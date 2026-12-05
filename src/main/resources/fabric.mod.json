@@ -12,6 +12,9 @@
 	"entrypoints": {
 		"client": [
 			"com.lightningnotes.client.LightningNotesClient"
+		],
+		"modmenu": [
+			"com.lightningnotes.client.compat.ModMenuIntegration"
 		]
 	},
 	"depends": {

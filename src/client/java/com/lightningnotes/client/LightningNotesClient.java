@@ -1,5 +1,6 @@
 package com.lightningnotes.client;
 
+import com.lightningnotes.client.config.ConfigManager;
 import net.fabricmc.api.ClientModInitializer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -10,6 +11,7 @@ public class LightningNotesClient implements ClientModInitializer {
 
 	@Override
 	public void onInitializeClient() {
+		ConfigManager.init();
 		LOGGER.info("LightningNotes client initialized!");
 	}
 }
