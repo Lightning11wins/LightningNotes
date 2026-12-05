@@ -1,0 +1,26 @@
+{
+	"schemaVersion": 1,
+	"id": "lightningnotes",
+	"version": "${version}",
+	"name": "LightningNotes",
+	"description": "A fast, single-note Obsidian-style Live Preview Markdown notepad for Minecraft.",
+	"authors": [
+		"Lightning11wins"
+	],
+	"license": "GPL-3.0-only",
+	"environment": "client",
+	"entrypoints": {
+		"client": [
+			"com.lightningnotes.client.LightningNotesClient"
+		]
+	},
+	"depends": {
+		"fabricloader": ">=0.20.1",
+		"minecraft": "~26.1.2",
+		"java": ">=25",
+		"fabric-api": "*"
+	},
+	"suggests": {
+		"modmenu": "*"
+	}
+}
