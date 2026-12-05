@@ -1,0 +1,839 @@
+package com.lightningnotes.client.ui;
+
+import com.lightningnotes.client.config.ConfigManager;
+import com.lightningnotes.client.render.MarkdownLayoutRenderer;
+import com.lightningnotes.client.render.MarkdownLayoutRenderer.CaretPos;
+import com.lightningnotes.client.render.MarkdownLayoutRenderer.CheckboxRect;
+import com.lightningnotes.client.render.MarkdownLayoutRenderer.LayoutResult;
+import com.lightningnotes.client.render.MarkdownLayoutRenderer.VisualLine;
+import com.lightningnotes.client.render.PlayerHeadCache;
+import com.lightningnotes.config.LightningNotesConfig;
+import com.lightningnotes.editor.EditorDocument;
+import com.lightningnotes.markdown.MarkdownModel.ParsedDocument;
+import com.lightningnotes.markdown.MarkdownParser;
+import com.mojang.blaze3d.platform.cursor.CursorTypes;
+import net.minecraft.client.KeyMapping;
+import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.input.CharacterEvent;
+import net.minecraft.client.input.KeyEvent;
+import net.minecraft.client.input.MouseButtonEvent;
+import net.minecraft.network.chat.Component;
+import org.lwjgl.glfw.GLFW;
+
+import java.util.List;
+
+/**
+ * Translucent full-height side-panel Markdown Live Preview editor.
+ * Opens immediately focused with cursor at the top, does not dim/blur the game view,
+ * supports edge drag-resizing, slim top-bar actions (Pin, Settings, Close),
+ * Obsidian-style Live Preview rendering, and external file synchronization.
+ */
+public class NotesScreen extends Screen {
+	private static final int OUTER_MARGIN = 6;
+	private static final int HEADER_HEIGHT = 22;
+	private static final int EDITOR_PAD_X = 10;
+	private static final int EDITOR_PAD_Y = 8;
+	private static final int SCROLLBAR_WIDTH = 3;
+	private static final int RESIZE_HIT_HALF = 4;
+	private static final int HEADER_BTN_SIZE = 16;
+	private static final int HEADER_BTN_GAP = 3;
+
+	private static final long SLIDE_DURATION_MS = 130L;
+	private static final long AUTOSAVE_DEBOUNCE_MS = 600L;
+	private static final long MULTI_CLICK_WINDOW_MS = 400L;
+
+	private final KeyMapping openKeyMapping;
+	private final EditorDocument document = new EditorDocument();
+
+	private ParsedDocument parsedDocument;
+	private LayoutResult layoutResult;
+	private long cachedVersion = -1L;
+	private int cachedSelStart = -2;
+	private int cachedSelEnd = -2;
+	private int cachedLayoutWidth = -1;
+
+	private int scrollY = 0;
+	private float preferredCaretX = -1f;
+	private long openedAtMs;
+	private long lastCaretActivityMs;
+
+	private boolean dirty = false;
+	private long lastEditMs = 0L;
+
+	private boolean draggingResize = false;
+	private boolean draggingSelection = false;
+	private long lastClickMs = 0L;
+	private int clickStreak = 0;
+	private double lastClickX = 0;
+	private double lastClickY = 0;
+
+	public NotesScreen(KeyMapping openKeyMapping) {
+		super(Component.translatable("screen.lightningnotes.notes.title"));
+		this.openKeyMapping = openKeyMapping;
+		this.openedAtMs = System.currentTimeMillis();
+		this.lastCaretActivityMs = this.openedAtMs;
+		reloadFromDiskAndFocusTop();
+	}
+
+	private void reloadFromDiskAndFocusTop() {
+		String content = ConfigManager.loadOrReloadNote();
+		this.document.setTextAndReset(content);
+		this.document.placeCaretAtTop();
+		this.scrollY = 0;
+		this.dirty = false;
+		invalidateLayout();
+	}
+
+	private void onConfigUpdated() {
+		// If the user changed the note path in settings, reload the newly selected file
+		if (ConfigManager.getNoteStorage().hasExternalChanges(ConfigManager.getResolvedNotePath())) {
+			reloadFromDiskAndFocusTop();
+		} else {
+			invalidateLayout();
+		}
+	}
+
+	private void invalidateLayout() {
+		this.cachedVersion = -1L;
+		this.cachedLayoutWidth = -1;
+	}
+
+	@Override
+	protected void init() {
+		super.init();
+		invalidateLayout();
+	}
+
+	@Override
+	public boolean isPauseScreen() {
+		return ConfigManager.get().isPauseSingleplayer();
+	}
+
+	@Override
+	public void extractBackground(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float partialTick) {
+		// Intentionally empty: never dim or blur the live game world behind the panel.
+	}
+
+	@Override
+	public void tick() {
+		super.tick();
+		if (this.dirty && System.currentTimeMillis() - this.lastEditMs >= AUTOSAVE_DEBOUNCE_MS) {
+			flushSave();
+		}
+	}
+
+	public void flushSave() {
+		if (this.dirty) {
+			ConfigManager.saveNote(this.document.getText());
+			this.dirty = false;
+		}
+	}
+
+	@Override
+	public void onClose() {
+		flushSave();
+		super.onClose();
+	}
+
+	@Override
+	public void removed() {
+		flushSave();
+		super.removed();
+	}
+
+	// ---- Panel geometry helpers ----
+
+	private LightningNotesConfig.PanelSide panelSide() {
+		return ConfigManager.get().getPanelSide();
+	}
+
+	private int effectivePanelWidth() {
+		int maxAllowed = Math.max(LightningNotesConfig.MIN_PANEL_WIDTH, this.width - 36);
+		return Math.clamp(ConfigManager.get().getPanelWidth(), LightningNotesConfig.MIN_PANEL_WIDTH, maxAllowed);
+	}
+
+	private float slideProgress() {
+		if (ConfigManager.get().isReducedMotion()) {
+			return 1.0f;
+		}
+		long elapsed = System.currentTimeMillis() - this.openedAtMs;
+		if (elapsed >= SLIDE_DURATION_MS) {
+			return 1.0f;
+		}
+		float t = Math.clamp((float) elapsed / SLIDE_DURATION_MS, 0.0f, 1.0f);
+		// Cubic ease-out
+		float inv = 1.0f - t;
+		return 1.0f - inv * inv * inv;
+	}
+
+	private int panelX() {
+		int pw = effectivePanelWidth();
+		float slide = slideProgress();
+		int offset = Math.round((1.0f - slide) * (pw + OUTER_MARGIN));
+		if (panelSide() == LightningNotesConfig.PanelSide.LEFT) {
+			return OUTER_MARGIN - offset;
+		}
+		return this.width - OUTER_MARGIN - pw + offset;
+	}
+
+	private int panelY() {
+		return OUTER_MARGIN;
+	}
+
+	private int panelHeight() {
+		return Math.max(80, this.height - OUTER_MARGIN * 2);
+	}
+
+	private int resizeEdgeX() {
+		int px = panelX();
+		return panelSide() == LightningNotesConfig.PanelSide.LEFT ? px + effectivePanelWidth() : px;
+	}
+
+	private int editorLeft() {
+		return panelX() + EDITOR_PAD_X;
+	}
+
+	private int editorTop() {
+		return panelY() + HEADER_HEIGHT + EDITOR_PAD_Y;
+	}
+
+	private int editorWidth() {
+		return Math.max(40, effectivePanelWidth() - EDITOR_PAD_X * 2 - SCROLLBAR_WIDTH - 3);
+	}
+
+	private int editorHeight() {
+		return Math.max(30, panelHeight() - HEADER_HEIGHT - EDITOR_PAD_Y * 2);
+	}
+
+	private boolean isInsidePanel(double x, double y) {
+		int px = panelX();
+		int py = panelY();
+		return x >= px && x <= px + effectivePanelWidth() && y >= py && y <= py + panelHeight();
+	}
+
+	private boolean isOnResizeEdge(double x, double y) {
+		int py = panelY();
+		return y >= py && y <= py + panelHeight() && Math.abs(x - resizeEdgeX()) <= RESIZE_HIT_HALF;
+	}
+
+	private int headerButtonY() {
+		return panelY() + (HEADER_HEIGHT - HEADER_BTN_SIZE) / 2;
+	}
+
+	private int closeBtnX() {
+		return panelX() + effectivePanelWidth() - 6 - HEADER_BTN_SIZE;
+	}
+
+	private int settingsBtnX() {
+		return closeBtnX() - HEADER_BTN_GAP - HEADER_BTN_SIZE;
+	}
+
+	private int pinBtnX() {
+		return settingsBtnX() - HEADER_BTN_GAP - HEADER_BTN_SIZE;
+	}
+
+	private boolean hitBtn(int bx, int by, double mx, double my) {
+		return mx >= bx && mx < bx + HEADER_BTN_SIZE && my >= by && my < by + HEADER_BTN_SIZE;
+	}
+
+	private void ensureLayoutUpToDate() {
+		int selStart = document.getSelectionStart();
+		int selEnd = document.getSelectionEnd();
+		int ew = editorWidth();
+
+		if (parsedDocument == null
+			|| layoutResult == null
+			|| cachedVersion != document.getVersion()
+			|| cachedSelStart != selStart
+			|| cachedSelEnd != selEnd
+			|| cachedLayoutWidth != ew) {
+			parsedDocument = MarkdownParser.parse(document.getText(), selStart, selEnd);
+			layoutResult = MarkdownLayoutRenderer.layout(this.font, parsedDocument, ew);
+			cachedVersion = document.getVersion();
+			cachedSelStart = selStart;
+			cachedSelEnd = selEnd;
+			cachedLayoutWidth = ew;
+			clampScroll();
+		}
+	}
+
+	private void clampScroll() {
+		if (layoutResult == null) {
+			scrollY = 0;
+			return;
+		}
+		int maxScroll = Math.max(0, layoutResult.totalHeight() - editorHeight());
+		scrollY = Math.clamp(scrollY, 0, maxScroll);
+	}
+
+	private void ensureCaretVisible() {
+		ensureLayoutUpToDate();
+		CaretPos pos = MarkdownLayoutRenderer.locateCaret(layoutResult, this.font, document.getCaret());
+		int vh = editorHeight();
+		if (pos.y() < scrollY) {
+			scrollY = pos.y();
+		} else if (pos.y() + pos.height() > scrollY + vh) {
+			scrollY = pos.y() + pos.height() - vh;
+		}
+		clampScroll();
+	}
+
+	private void markEdited() {
+		this.dirty = true;
+		this.lastEditMs = System.currentTimeMillis();
+		this.lastCaretActivityMs = this.lastEditMs;
+		this.preferredCaretX = -1f;
+	}
+
+	private void touchCaret() {
+		this.lastCaretActivityMs = System.currentTimeMillis();
+	}
+
+	// ---- Rendering ----
+
+	@Override
+	public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float partialTick) {
+		ensureLayoutUpToDate();
+
+		LightningNotesConfig cfg = ConfigManager.get();
+		int px = panelX();
+		int py = panelY();
+		int pw = effectivePanelWidth();
+		int ph = panelHeight();
+
+		float bgOpacity = cfg.getPanelOpacity();
+		int bgAlpha = Math.clamp(Math.round(bgOpacity * 255.0f), 40, 255);
+		int panelBg = (bgAlpha << 24) | 0x0013161E;
+		int headerBg = (Math.min(255, bgAlpha + 16) << 24) | 0x00191D28;
+		int borderColor = 0x99353D52;
+		int dividerColor = 0x66353D52;
+
+		// Main translucent dark panel
+		graphics.fill(px, py, px + pw, py + ph, panelBg);
+		graphics.fill(px, py, px + pw, py + HEADER_HEIGHT, headerBg);
+		graphics.outline(px, py, pw, ph, borderColor);
+		graphics.fill(px + 1, py + HEADER_HEIGHT, px + pw - 1, py + HEADER_HEIGHT + 1, dividerColor);
+
+		// Resize handle highlight on inner edge
+		boolean hoveringResize = draggingResize || isOnResizeEdge(mouseX, mouseY);
+		if (hoveringResize) {
+			int edgeX = resizeEdgeX();
+			int hlX = panelSide() == LightningNotesConfig.PanelSide.LEFT ? edgeX - 2 : edgeX;
+			graphics.fill(hlX, py + 1, hlX + 2, py + ph - 1, draggingResize ? 0xFF7289DA : 0xAA5865F2);
+			graphics.requestCursor(CursorTypes.RESIZE_EW);
+		}
+
+		// Slim top bar title + icon buttons
+		int titleY = py + (HEADER_HEIGHT - this.font.lineHeight) / 2;
+		graphics.text(this.font, this.title, px + 8, titleY, 0xFFB8C0D4, false);
+
+		int btnY = headerButtonY();
+		int pinX = pinBtnX();
+		int setX = settingsBtnX();
+		int clsX = closeBtnX();
+
+		boolean hoverPin = !draggingResize && hitBtn(pinX, btnY, mouseX, mouseY);
+		boolean hoverSet = !draggingResize && hitBtn(setX, btnY, mouseX, mouseY);
+		boolean hoverCls = !draggingResize && hitBtn(clsX, btnY, mouseX, mouseY);
+
+		drawHeaderButtonBg(graphics, pinX, btnY, hoverPin, cfg.isPinned());
+		drawPinIcon(graphics, pinX, btnY, cfg.isPinned() ? 0xFFFFFFFF : (hoverPin ? 0xFFFFFFFF : 0xFFA2ABC0));
+
+		drawHeaderButtonBg(graphics, setX, btnY, hoverSet, false);
+		drawGearIcon(graphics, setX, btnY, hoverSet ? 0xFFFFFFFF : 0xFFA2ABC0);
+
+		drawHeaderButtonBg(graphics, clsX, btnY, hoverCls, false);
+		drawCloseIcon(graphics, clsX, btnY, hoverCls ? 0xFFFFFFFF : 0xFFA2ABC0);
+
+		if (hoverPin || hoverSet || hoverCls) {
+			graphics.requestCursor(CursorTypes.POINTING_HAND);
+			Component tip = hoverPin
+				? Component.translatable(cfg.isPinned() ? "screen.lightningnotes.notes.unpin" : "screen.lightningnotes.notes.pin")
+				: hoverSet
+					? Component.translatable("screen.lightningnotes.notes.settings")
+					: Component.translatable("screen.lightningnotes.notes.close");
+			graphics.setTooltipForNextFrame(this.font, tip, mouseX, mouseY);
+		}
+
+		// Scissored Markdown Live Preview viewport
+		int edLeft = editorLeft();
+		int edTop = editorTop();
+		int edW = editorWidth();
+		int edH = editorHeight();
+
+		graphics.enableScissor(px + 2, py + HEADER_HEIGHT + 1, px + pw - 2, py + ph - 2);
+
+		if (document.getText().isEmpty()) {
+			graphics.text(
+				this.font,
+				Component.translatable("screen.lightningnotes.notes.placeholder"),
+				edLeft,
+				edTop,
+				0x669AA3B8,
+				false
+			);
+		}
+
+		boolean caretVisible = ((System.currentTimeMillis() - this.lastCaretActivityMs) / 500L) % 2L == 0L;
+		MarkdownLayoutRenderer.render(
+			graphics,
+			this.font,
+			layoutResult,
+			edLeft,
+			edTop,
+			edW,
+			edH,
+			scrollY,
+			document.getSelectionStart(),
+			document.getSelectionEnd(),
+			document.getCaret(),
+			caretVisible,
+			1.0f
+		);
+
+		graphics.disableScissor();
+
+		// Scrollbar when content overflows
+		if (layoutResult.totalHeight() > edH) {
+			int trackX = px + pw - SCROLLBAR_WIDTH - 3;
+			int trackY = edTop;
+			int trackH = edH;
+			graphics.fill(trackX, trackY, trackX + SCROLLBAR_WIDTH, trackY + trackH, 0x22FFFFFF);
+
+			int thumbH = Math.max(18, Math.round((float) edH * edH / layoutResult.totalHeight()));
+			int maxScroll = Math.max(1, layoutResult.totalHeight() - edH);
+			int thumbY = trackY + Math.round((float) scrollY / maxScroll * (trackH - thumbH));
+			graphics.fill(trackX, thumbY, trackX + SCROLLBAR_WIDTH, thumbY + thumbH, 0x889AA4BC);
+		}
+
+		// Editor cursor & interactive hover tooltips (checkboxes & @username mentions)
+		if (!hoveringResize && !hoverPin && !hoverSet && !hoverCls
+			&& mouseX >= px + 2 && mouseX <= px + pw - 2
+			&& mouseY >= py + HEADER_HEIGHT + 1 && mouseY <= py + ph - 2) {
+			double relX = mouseX - edLeft;
+			double relY = mouseY - edTop + scrollY;
+			CheckboxRect cb = MarkdownLayoutRenderer.hitTestCheckbox(layoutResult, relX, relY);
+			if (cb != null) {
+				graphics.requestCursor(CursorTypes.POINTING_HAND);
+			} else {
+				graphics.requestCursor(CursorTypes.IBEAM);
+				String mention = MarkdownLayoutRenderer.hitTestMention(layoutResult, relX, relY);
+				if (mention != null) {
+					boolean online = PlayerHeadCache.isOnline(mention);
+					Component tip = Component.translatable(
+						online ? "screen.lightningnotes.mention.online" : "screen.lightningnotes.mention.offline",
+						mention
+					);
+					graphics.setTooltipForNextFrame(this.font, tip, mouseX, mouseY);
+				}
+			}
+		}
+
+		super.extractRenderState(graphics, mouseX, mouseY, partialTick);
+	}
+
+	private void drawHeaderButtonBg(GuiGraphicsExtractor graphics, int x, int y, boolean hovered, boolean active) {
+		int bg = active ? (hovered ? 0xDD6C7AF5 : 0xBB5865F2) : (hovered ? 0x44FFFFFF : 0x00000000);
+		if (bg != 0) {
+			graphics.fill(x, y, x + HEADER_BTN_SIZE, y + HEADER_BTN_SIZE, bg);
+		}
+	}
+
+	private void drawPinIcon(GuiGraphicsExtractor graphics, int x, int y, int color) {
+		// Crisp 16x16 pushpin glyph
+		graphics.fill(x + 6, y + 3, x + 10, y + 5, color);  // top cap
+		graphics.fill(x + 7, y + 5, x + 9, y + 8, color);   // neck
+		graphics.fill(x + 5, y + 8, x + 11, y + 10, color); // flange
+		graphics.fill(x + 7, y + 10, x + 9, y + 13, color); // needle
+	}
+
+	private void drawGearIcon(GuiGraphicsExtractor graphics, int x, int y, int color) {
+		// Crisp 16x16 gear glyph
+		graphics.fill(x + 7, y + 3, x + 9, y + 5, color);   // top tooth
+		graphics.fill(x + 7, y + 11, x + 9, y + 13, color); // bottom tooth
+		graphics.fill(x + 3, y + 7, x + 5, y + 9, color);   // left tooth
+		graphics.fill(x + 11, y + 7, x + 13, y + 9, color); // right tooth
+		graphics.fill(x + 5, y + 5, x + 11, y + 6, color);  // top ring
+		graphics.fill(x + 5, y + 10, x + 11, y + 11, color);// bottom ring
+		graphics.fill(x + 5, y + 5, x + 6, y + 11, color);  // left ring
+		graphics.fill(x + 10, y + 5, x + 11, y + 11, color);// right ring
+	}
+
+	private void drawCloseIcon(GuiGraphicsExtractor graphics, int x, int y, int color) {
+		// Crisp diagonal X inside 16x16
+		for (int i = 0; i < 7; i++) {
+			graphics.fill(x + 4 + i, y + 4 + i, x + 6 + i, y + 6 + i, color);
+			graphics.fill(x + 10 - i, y + 4 + i, x + 12 - i, y + 6 + i, color);
+		}
+	}
+
+	// ---- Mouse input ----
+
+	@Override
+	public boolean mouseClicked(MouseButtonEvent event, boolean doubled) {
+		if (event.button() != GLFW.GLFW_MOUSE_BUTTON_LEFT) {
+			return super.mouseClicked(event, doubled);
+		}
+		double mx = event.x();
+		double my = event.y();
+
+		// 1. Resize border drag
+		if (isOnResizeEdge(mx, my)) {
+			this.draggingResize = true;
+			return true;
+		}
+
+		// 2. Clicking outside panel closes immediately
+		if (!isInsidePanel(mx, my)) {
+			onClose();
+			return true;
+		}
+
+		// 3. Top bar icon buttons
+		int btnY = headerButtonY();
+		if (hitBtn(pinBtnX(), btnY, mx, my)) {
+			LightningNotesConfig cfg = ConfigManager.get();
+			cfg.setPinned(!cfg.isPinned());
+			ConfigManager.saveConfig();
+			return true;
+		}
+		if (hitBtn(settingsBtnX(), btnY, mx, my)) {
+			flushSave();
+			if (this.minecraft != null) {
+				this.minecraft.setScreen(new ConfigScreen(this, this::onConfigUpdated));
+			}
+			return true;
+		}
+		if (hitBtn(closeBtnX(), btnY, mx, my)) {
+			onClose();
+			return true;
+		}
+
+		// 4. Inside editor viewport
+		if (my >= panelY() + HEADER_HEIGHT) {
+			ensureLayoutUpToDate();
+			double relX = mx - editorLeft();
+			double relY = my - editorTop() + scrollY;
+
+			// Direct checkbox toggle
+			CheckboxRect cb = MarkdownLayoutRenderer.hitTestCheckbox(layoutResult, relX, relY);
+			if (cb != null) {
+				if (document.toggleCheckboxAtLine(cb.lineIndex())) {
+					markEdited();
+					flushSave();
+				}
+				return true;
+			}
+
+			int offset = MarkdownLayoutRenderer.hitTestOffset(layoutResult, this.font, relX, relY);
+			long now = System.currentTimeMillis();
+			boolean nearPrev = Math.hypot(mx - lastClickX, my - lastClickY) <= 5.0;
+			if (now - lastClickMs <= MULTI_CLICK_WINDOW_MS && nearPrev) {
+				clickStreak = Math.min(3, clickStreak + 1);
+			} else {
+				clickStreak = 1;
+			}
+			lastClickMs = now;
+			lastClickX = mx;
+			lastClickY = my;
+
+			if (clickStreak == 2) {
+				document.selectWordAt(offset);
+				draggingSelection = false;
+			} else if (clickStreak >= 3) {
+				document.selectLineAt(offset);
+				draggingSelection = false;
+			} else {
+				document.setCaret(offset, event.hasShiftDown());
+				draggingSelection = true;
+			}
+
+			preferredCaretX = -1f;
+			touchCaret();
+			return true;
+		}
+
+		return true;
+	}
+
+	@Override
+	public boolean mouseDragged(MouseButtonEvent event, double dx, double dy) {
+		if (event.button() != GLFW.GLFW_MOUSE_BUTTON_LEFT) {
+			return super.mouseDragged(event, dx, dy);
+		}
+		if (draggingResize) {
+			int maxAllowed = Math.max(LightningNotesConfig.MIN_PANEL_WIDTH, this.width - 36);
+			int newWidth;
+			if (panelSide() == LightningNotesConfig.PanelSide.LEFT) {
+				newWidth = (int) Math.round(event.x() - OUTER_MARGIN);
+			} else {
+				newWidth = (int) Math.round((this.width - OUTER_MARGIN) - event.x());
+			}
+			ConfigManager.get().setPanelWidth(Math.clamp(newWidth, LightningNotesConfig.MIN_PANEL_WIDTH, maxAllowed));
+			invalidateLayout();
+			return true;
+		}
+
+		if (draggingSelection) {
+			ensureLayoutUpToDate();
+			// Auto-scroll gently if dragging above or below viewport
+			int edTop = editorTop();
+			int edBottom = edTop + editorHeight();
+			if (event.y() < edTop) {
+				scrollY -= 8;
+				clampScroll();
+			} else if (event.y() > edBottom) {
+				scrollY += 8;
+				clampScroll();
+			}
+			double relX = event.x() - editorLeft();
+			double relY = event.y() - edTop + scrollY;
+			int offset = MarkdownLayoutRenderer.hitTestOffset(layoutResult, this.font, relX, relY);
+			document.setCaret(offset, true);
+			touchCaret();
+			return true;
+		}
+
+		return super.mouseDragged(event, dx, dy);
+	}
+
+	@Override
+	public boolean mouseReleased(MouseButtonEvent event) {
+		if (event.button() == GLFW.GLFW_MOUSE_BUTTON_LEFT) {
+			if (draggingResize) {
+				draggingResize = false;
+				ConfigManager.saveConfig();
+				return true;
+			}
+			if (draggingSelection) {
+				draggingSelection = false;
+				return true;
+			}
+		}
+		return super.mouseReleased(event);
+	}
+
+	@Override
+	public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double scrollYDelta) {
+		if (isInsidePanel(mouseX, mouseY)) {
+			ensureLayoutUpToDate();
+			scrollY -= (int) Math.round(scrollYDelta * 18.0);
+			clampScroll();
+			return true;
+		}
+		return super.mouseScrolled(mouseX, mouseY, scrollX, scrollYDelta);
+	}
+
+	// ---- Keyboard input ----
+
+	@Override
+	public boolean keyPressed(KeyEvent event) {
+		int key = event.key();
+		boolean ctrl = event.hasControlDownWithQuirk();
+		boolean shift = event.hasShiftDown();
+
+		// Escape closes immediately
+		if (event.isEscape()) {
+			onClose();
+			return true;
+		}
+
+		// If the user bound a non-typing function key (F1-F24) to open notes, pressing it again closes
+		if (openKeyMapping != null && openKeyMapping.matches(event) && isNonTypingToggleKey(key)) {
+			onClose();
+			return true;
+		}
+
+		// Clipboard & standard shortcuts
+		if (event.isSelectAll()) {
+			document.selectAll();
+			touchCaret();
+			return true;
+		}
+		if (event.isCopy()) {
+			if (document.hasSelection() && this.minecraft != null) {
+				this.minecraft.keyboardHandler.setClipboard(document.getSelectedText());
+			}
+			return true;
+		}
+		if (event.isCut()) {
+			if (document.hasSelection() && this.minecraft != null) {
+				this.minecraft.keyboardHandler.setClipboard(document.cutSelection());
+				markEdited();
+				ensureCaretVisible();
+			}
+			return true;
+		}
+		if (event.isPaste()) {
+			if (this.minecraft != null) {
+				String clip = this.minecraft.keyboardHandler.getClipboard();
+				if (clip != null && !clip.isEmpty()) {
+					document.insertText(clip);
+					markEdited();
+					ensureCaretVisible();
+				}
+			}
+			return true;
+		}
+
+		if (ctrl) {
+			switch (key) {
+				case GLFW.GLFW_KEY_Z -> {
+					boolean changed = shift ? document.redo() : document.undo();
+					if (changed) {
+						markEdited();
+						ensureCaretVisible();
+					}
+					return true;
+				}
+				case GLFW.GLFW_KEY_Y -> {
+					if (document.redo()) {
+						markEdited();
+						ensureCaretVisible();
+					}
+					return true;
+				}
+				case GLFW.GLFW_KEY_B -> {
+					document.toggleWrap("**");
+					markEdited();
+					ensureCaretVisible();
+					return true;
+				}
+				case GLFW.GLFW_KEY_I -> {
+					document.toggleWrap("*");
+					markEdited();
+					ensureCaretVisible();
+					return true;
+				}
+				default -> {
+				}
+			}
+		}
+
+		switch (key) {
+			case GLFW.GLFW_KEY_ENTER, GLFW.GLFW_KEY_KP_ENTER -> {
+				document.insertNewlineWithAutoContinue();
+				markEdited();
+				ensureCaretVisible();
+				return true;
+			}
+			case GLFW.GLFW_KEY_TAB -> {
+				document.indent(shift);
+				markEdited();
+				ensureCaretVisible();
+				return true;
+			}
+			case GLFW.GLFW_KEY_BACKSPACE -> {
+				document.backspace(ctrl);
+				markEdited();
+				ensureCaretVisible();
+				return true;
+			}
+			case GLFW.GLFW_KEY_DELETE -> {
+				document.deleteForward(ctrl);
+				markEdited();
+				ensureCaretVisible();
+				return true;
+			}
+			case GLFW.GLFW_KEY_LEFT -> {
+				document.moveLeft(shift, ctrl);
+				preferredCaretX = -1f;
+				touchCaret();
+				ensureCaretVisible();
+				return true;
+			}
+			case GLFW.GLFW_KEY_RIGHT -> {
+				document.moveRight(shift, ctrl);
+				preferredCaretX = -1f;
+				touchCaret();
+				ensureCaretVisible();
+				return true;
+			}
+			case GLFW.GLFW_KEY_UP -> {
+				moveVertical(-1, shift);
+				return true;
+			}
+			case GLFW.GLFW_KEY_DOWN -> {
+				moveVertical(1, shift);
+				return true;
+			}
+			case GLFW.GLFW_KEY_PAGE_UP -> {
+				moveVertical(-Math.max(1, editorHeight() / (this.font.lineHeight + 4)), shift);
+				return true;
+			}
+			case GLFW.GLFW_KEY_PAGE_DOWN -> {
+				moveVertical(Math.max(1, editorHeight() / (this.font.lineHeight + 4)), shift);
+				return true;
+			}
+			case GLFW.GLFW_KEY_HOME -> {
+				if (ctrl) {
+					document.moveDocStart(shift);
+				} else {
+					document.moveLineStart(shift);
+				}
+				preferredCaretX = -1f;
+				touchCaret();
+				ensureCaretVisible();
+				return true;
+			}
+			case GLFW.GLFW_KEY_END -> {
+				if (ctrl) {
+					document.moveDocEnd(shift);
+				} else {
+					document.moveLineEnd(shift);
+				}
+				preferredCaretX = -1f;
+				touchCaret();
+				ensureCaretVisible();
+				return true;
+			}
+			default -> {
+				return super.keyPressed(event);
+			}
+		}
+	}
+
+	private void moveVertical(int deltaLines, boolean select) {
+		ensureLayoutUpToDate();
+		List<VisualLine> lines = layoutResult.visualLines();
+		if (lines.isEmpty()) {
+			return;
+		}
+		CaretPos current = MarkdownLayoutRenderer.locateCaret(layoutResult, this.font, document.getCaret());
+		if (preferredCaretX < 0f) {
+			preferredCaretX = current.x();
+		}
+		int targetIdx = Math.clamp(current.visualLineIndex() + deltaLines, 0, lines.size() - 1);
+		if (targetIdx == current.visualLineIndex()) {
+			document.setCaret(deltaLines < 0 ? 0 : document.getText().length(), select);
+		} else {
+			int nextOffset = MarkdownLayoutRenderer.hitTestOffsetOnVisualLine(this.font, lines.get(targetIdx), preferredCaretX);
+			document.setCaret(nextOffset, select);
+		}
+		touchCaret();
+		ensureCaretVisible();
+	}
+
+	@Override
+	public boolean charTyped(CharacterEvent event) {
+		int cp = event.codepoint();
+		if (Character.isISOControl(cp)) {
+			return false;
+		}
+		String ch = event.codepointAsString();
+		if (!ch.isEmpty()) {
+			document.insertText(ch);
+			markEdited();
+			ensureCaretVisible();
+			return true;
+		}
+		return false;
+	}
+
+	private static boolean isNonTypingToggleKey(int key) {
+		return (key >= GLFW.GLFW_KEY_F1 && key <= GLFW.GLFW_KEY_F25)
+			|| key == GLFW.GLFW_KEY_INSERT
+			|| key == GLFW.GLFW_KEY_PAUSE;
+	}
+}
