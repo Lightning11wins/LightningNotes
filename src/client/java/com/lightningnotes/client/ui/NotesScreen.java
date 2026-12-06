@@ -1,5 +1,6 @@
 package com.lightningnotes.client.ui;
 
+import com.lightningnotes.client.compat.ClientCompat;
 import com.lightningnotes.client.config.ConfigManager;
 import com.lightningnotes.client.render.MarkdownLayoutRenderer;
 import com.lightningnotes.client.render.MarkdownLayoutRenderer.CaretPos;
@@ -11,6 +12,7 @@ import com.lightningnotes.config.LightningNotesConfig;
 import com.lightningnotes.editor.EditorDocument;
 import com.lightningnotes.markdown.MarkdownModel.ParsedDocument;
 import com.lightningnotes.markdown.MarkdownParser;
+import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.platform.cursor.CursorTypes;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
@@ -19,7 +21,6 @@ import net.minecraft.client.input.CharacterEvent;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.network.chat.Component;
-import org.lwjgl.glfw.GLFW;
 
 import java.util.List;
 
@@ -102,8 +103,16 @@ public class NotesScreen extends Screen {
 	@Override
 	protected void init() {
 		super.init();
+		ClientCompat.startTextInput(this.minecraft, this);
 		invalidateLayout();
 	}
+
+	//? if >=26.3 {
+	@Override
+	public boolean isInputCaptured() {
+		return true;
+	}
+	//?}
 
 	@Override
 	public boolean isPauseScreen() {
@@ -139,6 +148,7 @@ public class NotesScreen extends Screen {
 	@Override
 	public void removed() {
 		flushSave();
+		ClientCompat.stopTextInput(this.minecraft, this);
 		super.removed();
 	}
 
@@ -362,6 +372,10 @@ public class NotesScreen extends Screen {
 		int edW = editorWidth();
 		int edH = editorHeight();
 
+		if (slideProgress() >= 1.0f) {
+			ClientCompat.setTextInputArea(this.minecraft, edLeft, edTop, edLeft + edW, edTop + edH);
+		}
+
 		graphics.enableScissor(px + 2, py + HEADER_HEIGHT + 1, px + pw - 2, py + ph - 2);
 
 		if (document.getText().isEmpty()) {
@@ -472,7 +486,7 @@ public class NotesScreen extends Screen {
 
 	@Override
 	public boolean mouseClicked(MouseButtonEvent event, boolean doubled) {
-		if (event.button() != GLFW.GLFW_MOUSE_BUTTON_LEFT) {
+		if (event.button() != InputConstants.MOUSE_BUTTON_LEFT) {
 			return super.mouseClicked(event, doubled);
 		}
 		double mx = event.x();
@@ -501,7 +515,7 @@ public class NotesScreen extends Screen {
 		if (hitBtn(settingsBtnX(), btnY, mx, my)) {
 			flushSave();
 			if (this.minecraft != null) {
-				this.minecraft.setScreen(new ConfigScreen(this, this::onConfigUpdated));
+				ClientCompat.setScreen(this.minecraft, new ConfigScreen(this, this::onConfigUpdated));
 			}
 			return true;
 		}
@@ -559,7 +573,7 @@ public class NotesScreen extends Screen {
 
 	@Override
 	public boolean mouseDragged(MouseButtonEvent event, double dx, double dy) {
-		if (event.button() != GLFW.GLFW_MOUSE_BUTTON_LEFT) {
+		if (event.button() != InputConstants.MOUSE_BUTTON_LEFT) {
 			return super.mouseDragged(event, dx, dy);
 		}
 		if (draggingResize) {
@@ -600,7 +614,7 @@ public class NotesScreen extends Screen {
 
 	@Override
 	public boolean mouseReleased(MouseButtonEvent event) {
-		if (event.button() == GLFW.GLFW_MOUSE_BUTTON_LEFT) {
+		if (event.button() == InputConstants.MOUSE_BUTTON_LEFT) {
 			if (draggingResize) {
 				draggingResize = false;
 				ConfigManager.saveConfig();
@@ -678,95 +692,103 @@ public class NotesScreen extends Screen {
 		}
 
 		if (ctrl) {
-			switch (key) {
-				case GLFW.GLFW_KEY_Z -> {
-					boolean changed = shift ? document.redo() : document.undo();
-					if (changed) {
-						markEdited();
-						ensureCaretVisible();
-					}
-					return true;
-				}
-				case GLFW.GLFW_KEY_Y -> {
-					if (document.redo()) {
-						markEdited();
-						ensureCaretVisible();
-					}
-					return true;
-				}
-				case GLFW.GLFW_KEY_B -> {
-					document.toggleWrap("**");
+			//? if >=26.3 {
+			int shortcut = event.shortcutKey();
+			boolean isUndo = shortcut == InputConstants.KEYCODE_Z;
+			boolean isRedo = shortcut == InputConstants.KEYCODE_Y;
+			boolean isBold = shortcut == InputConstants.KEYCODE_B;
+			boolean isItalic = shortcut == 'i';
+			//?} else {
+			/*boolean isUndo = key == InputConstants.KEY_Z;
+			boolean isRedo = key == InputConstants.KEY_Y;
+			boolean isBold = key == InputConstants.KEY_B;
+			boolean isItalic = key == InputConstants.KEY_I;
+			*///?}
+			if (isUndo) {
+				boolean changed = shift ? document.redo() : document.undo();
+				if (changed) {
 					markEdited();
 					ensureCaretVisible();
-					return true;
 				}
-				case GLFW.GLFW_KEY_I -> {
-					document.toggleWrap("*");
+				return true;
+			}
+			if (isRedo) {
+				if (document.redo()) {
 					markEdited();
 					ensureCaretVisible();
-					return true;
 				}
-				default -> {
-				}
+				return true;
+			}
+			if (isBold) {
+				document.toggleWrap("**");
+				markEdited();
+				ensureCaretVisible();
+				return true;
+			}
+			if (isItalic) {
+				document.toggleWrap("*");
+				markEdited();
+				ensureCaretVisible();
+				return true;
 			}
 		}
 
 		switch (key) {
-			case GLFW.GLFW_KEY_ENTER, GLFW.GLFW_KEY_KP_ENTER -> {
+			case InputConstants.KEY_RETURN, InputConstants.KEY_NUMPADENTER -> {
 				document.insertNewlineWithAutoContinue();
 				markEdited();
 				ensureCaretVisible();
 				return true;
 			}
-			case GLFW.GLFW_KEY_TAB -> {
+			case InputConstants.KEY_TAB -> {
 				document.indent(shift);
 				markEdited();
 				ensureCaretVisible();
 				return true;
 			}
-			case GLFW.GLFW_KEY_BACKSPACE -> {
+			case InputConstants.KEY_BACKSPACE -> {
 				document.backspace(ctrl);
 				markEdited();
 				ensureCaretVisible();
 				return true;
 			}
-			case GLFW.GLFW_KEY_DELETE -> {
+			case InputConstants.KEY_DELETE -> {
 				document.deleteForward(ctrl);
 				markEdited();
 				ensureCaretVisible();
 				return true;
 			}
-			case GLFW.GLFW_KEY_LEFT -> {
+			case InputConstants.KEY_LEFT -> {
 				document.moveLeft(shift, ctrl);
 				preferredCaretX = -1f;
 				touchCaret();
 				ensureCaretVisible();
 				return true;
 			}
-			case GLFW.GLFW_KEY_RIGHT -> {
+			case InputConstants.KEY_RIGHT -> {
 				document.moveRight(shift, ctrl);
 				preferredCaretX = -1f;
 				touchCaret();
 				ensureCaretVisible();
 				return true;
 			}
-			case GLFW.GLFW_KEY_UP -> {
+			case InputConstants.KEY_UP -> {
 				moveVertical(-1, shift);
 				return true;
 			}
-			case GLFW.GLFW_KEY_DOWN -> {
+			case InputConstants.KEY_DOWN -> {
 				moveVertical(1, shift);
 				return true;
 			}
-			case GLFW.GLFW_KEY_PAGE_UP -> {
+			case InputConstants.KEY_PAGEUP -> {
 				moveVertical(-Math.max(1, editorHeight() / (this.font.lineHeight + 4)), shift);
 				return true;
 			}
-			case GLFW.GLFW_KEY_PAGE_DOWN -> {
+			case InputConstants.KEY_PAGEDOWN -> {
 				moveVertical(Math.max(1, editorHeight() / (this.font.lineHeight + 4)), shift);
 				return true;
 			}
-			case GLFW.GLFW_KEY_HOME -> {
+			case InputConstants.KEY_HOME -> {
 				if (ctrl) {
 					document.moveDocStart(shift);
 				} else {
@@ -777,7 +799,7 @@ public class NotesScreen extends Screen {
 				ensureCaretVisible();
 				return true;
 			}
-			case GLFW.GLFW_KEY_END -> {
+			case InputConstants.KEY_END -> {
 				if (ctrl) {
 					document.moveDocEnd(shift);
 				} else {
@@ -832,8 +854,9 @@ public class NotesScreen extends Screen {
 	}
 
 	private static boolean isNonTypingToggleKey(int key) {
-		return (key >= GLFW.GLFW_KEY_F1 && key <= GLFW.GLFW_KEY_F25)
-			|| key == GLFW.GLFW_KEY_INSERT
-			|| key == GLFW.GLFW_KEY_PAUSE;
+		return (key >= InputConstants.KEY_F1 && key <= InputConstants.KEY_F12)
+			|| (key >= InputConstants.KEY_F13 && key <= InputConstants.KEY_F24)
+			|| key == InputConstants.KEY_INSERT
+			|| key == InputConstants.KEY_PAUSE;
 	}
 }

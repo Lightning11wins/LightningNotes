@@ -7,6 +7,11 @@
 	"authors": [
 		"Lightning11wins"
 	],
+	"contact": {
+		"homepage": "https://github.com/Lightning11wins/LightningNotes",
+		"sources": "https://github.com/Lightning11wins/LightningNotes",
+		"issues": "https://github.com/Lightning11wins/LightningNotes/issues"
+	},
 	"license": "GPL-3.0-only",
 	"environment": "client",
 	"entrypoints": {
@@ -18,8 +23,8 @@
 		]
 	},
 	"depends": {
-		"fabricloader": ">=0.20.1",
-		"minecraft": "~26.1.2",
+		"fabricloader": ">=${min_loader_version}",
+		"minecraft": "${minecraft_range}",
 		"java": ">=25",
 		"fabric-api": "*"
 	},

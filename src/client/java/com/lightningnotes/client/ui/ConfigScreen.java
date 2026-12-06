@@ -1,5 +1,6 @@
 package com.lightningnotes.client.ui;
 
+import com.lightningnotes.client.compat.ClientCompat;
 import com.lightningnotes.client.config.ConfigManager;
 import com.lightningnotes.config.LightningNotesConfig;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
@@ -194,7 +195,7 @@ public class ConfigScreen extends Screen {
 	@Override
 	public void onClose() {
 		if (this.minecraft != null) {
-			this.minecraft.setScreen(this.parent);
+			ClientCompat.setScreen(this.minecraft, this.parent);
 		}
 	}
 

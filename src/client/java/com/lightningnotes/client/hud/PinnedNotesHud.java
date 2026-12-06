@@ -1,5 +1,6 @@
 package com.lightningnotes.client.hud;
 
+import com.lightningnotes.client.compat.ClientCompat;
 import com.lightningnotes.client.config.ConfigManager;
 import com.lightningnotes.client.render.MarkdownLayoutRenderer;
 import com.lightningnotes.client.render.MarkdownLayoutRenderer.LayoutResult;
@@ -35,11 +36,11 @@ public final class PinnedNotesHud {
 		Minecraft mc = Minecraft.getInstance();
 		LightningNotesConfig cfg = ConfigManager.get();
 
-		if (!cfg.isPinned() || mc.options.hideGui || mc.player == null || mc.level == null) {
+		if (!cfg.isPinned() || ClientCompat.isHudHidden(mc) || mc.player == null || mc.level == null) {
 			return;
 		}
 		// Suppress pinned overlay while the interactive editor screen itself is open
-		if (mc.screen instanceof NotesScreen) {
+		if (ClientCompat.getScreen(mc) instanceof NotesScreen) {
 			return;
 		}
 

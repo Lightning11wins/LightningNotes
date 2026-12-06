@@ -1,5 +1,6 @@
 package com.lightningnotes.client;
 
+import com.lightningnotes.client.compat.ClientCompat;
 import com.lightningnotes.client.config.ConfigManager;
 import com.lightningnotes.client.hud.PinnedNotesHud;
 import com.lightningnotes.client.ui.NotesScreen;
@@ -11,7 +12,6 @@ import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.resources.Identifier;
-import org.lwjgl.glfw.GLFW;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -33,8 +33,7 @@ public class LightningNotesClient implements ClientModInitializer {
 
 		openNotesKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
 			"key.lightningnotes.open_notes",
-			InputConstants.Type.KEYSYM,
-			GLFW.GLFW_KEY_N,
+			InputConstants.KEY_N,
 			category
 		));
 
@@ -62,9 +61,9 @@ public class LightningNotesClient implements ClientModInitializer {
 		lastHurtTime = currentHurtTime;
 		lastHealth = currentHealth;
 
-		if (tookDamage && ConfigManager.get().isAutoCloseOnDamage() && mc.screen instanceof NotesScreen notesScreen) {
+		if (tookDamage && ConfigManager.get().isAutoCloseOnDamage() && ClientCompat.getScreen(mc) instanceof NotesScreen notesScreen) {
 			notesScreen.flushSave();
-			mc.setScreen(null);
+			ClientCompat.setScreen(mc, null);
 			// Drain any queued key clicks so the panel doesn't immediately reopen on the same tick
 			while (openNotesKey.consumeClick()) {
 				// no-op
@@ -73,8 +72,8 @@ public class LightningNotesClient implements ClientModInitializer {
 		}
 
 		while (openNotesKey.consumeClick()) {
-			if (mc.screen == null) {
-				mc.setScreen(new NotesScreen(openNotesKey));
+			if (ClientCompat.getScreen(mc) == null) {
+				ClientCompat.setScreen(mc, new NotesScreen(openNotesKey));
 			}
 		}
 	}
