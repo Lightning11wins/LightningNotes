@@ -1,5 +1,8 @@
+import me.modmuss50.mpp.ReleaseType
+
 plugins {
 	id("net.fabricmc.fabric-loom")
+	id("me.modmuss50.mod-publish-plugin")
 	`maven-publish`
 }
 
@@ -12,6 +15,12 @@ val loaderVersion = property("loader_version").toString()
 val minLoaderVersion = property("min_loader_version").toString()
 val fabricApiVersion = property("fabric_api_version").toString()
 val modmenuVersion = property("modmenu_version").toString()
+val modrinthProjectId = property("modrinth_project_id").toString()
+val curseforgeProjectId = property("curseforge_project_id").toString()
+val publishMinecraftVersions = property("publish_minecraft_versions").toString()
+	.split(",")
+	.map { it.trim() }
+	.filter { it.isNotEmpty() }
 
 version = "$modVersion+$minecraftVersionLabel"
 group = property("group").toString()
@@ -89,6 +98,61 @@ tasks.register<Copy>("buildAndCollect") {
 	from(tasks.named<Jar>("jar").flatMap { it.archiveFile })
 	into(rootProject.layout.buildDirectory.dir("libs/$modVersion"))
 	dependsOn(tasks.named("build"))
+}
+
+val releaseType = when (providers.gradleProperty("release_type").getOrElse("beta").lowercase()) {
+	"stable", "release" -> ReleaseType.STABLE
+	"alpha" -> ReleaseType.ALPHA
+	else -> ReleaseType.BETA
+}
+val isDryRun = providers.gradleProperty("publish.dryRun").map { it.toBoolean() }.orElse(false)
+val changelogProvider = providers.gradleProperty("changelog")
+	.orElse(providers.fileContents(rootProject.layout.projectDirectory.file("CHANGELOG.md")).asText)
+
+publishMods {
+	file.set(tasks.named<Jar>("jar").flatMap { it.archiveFile })
+	version.set(project.version.toString())
+	displayName.set("LightningNotes $modVersion ($minecraftVersionLabel)")
+	type.set(releaseType)
+	changelog.set(changelogProvider)
+	modLoaders.add("fabric")
+	dryRun.set(isDryRun)
+
+	modrinth {
+		projectId.set(modrinthProjectId)
+		accessToken.set(
+			providers.environmentVariable("MODRINTH_TOKEN")
+				.orElse(providers.gradleProperty("modrinth.token"))
+		)
+		minecraftVersions.addAll(publishMinecraftVersions)
+		requires("fabric-api")
+		optional("modmenu")
+	}
+
+	curseforge {
+		projectId.set(curseforgeProjectId)
+		accessToken.set(
+			providers.environmentVariable("CURSEFORGE_TOKEN")
+				.orElse(providers.gradleProperty("curseforge.token"))
+		)
+		minecraftVersions.addAll(publishMinecraftVersions)
+		javaVersions.add(JavaVersion.VERSION_25)
+		client.set(true)
+		server.set(false)
+		requires("fabric-api")
+		optional("modmenu")
+	}
+
+	github {
+		parent(rootProject.tasks.named("publishGithub"))
+	}
+}
+
+listOf("publishMods", "publishModrinth", "publishCurseforge", "publishGithub").forEach { taskName ->
+	tasks.named(taskName) {
+		dependsOn(rootProject.tasks.named("testAll"))
+		dependsOn(rootProject.tasks.named("buildAll"))
+	}
 }
 
 publishing {
