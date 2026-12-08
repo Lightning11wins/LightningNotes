@@ -7,6 +7,7 @@ import com.google.gson.JsonParseException;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 
 public class LightningNotesConfig {
@@ -23,6 +24,18 @@ public class LightningNotesConfig {
 	public enum PanelSide {
 		RIGHT,
 		LEFT
+	}
+
+	public enum NotePathError {
+		INVALID_SYNTAX,
+		IS_DIRECTORY,
+		PARENT_NOT_DIRECTORY
+	}
+
+	public record NotePathResolution(Path path, NotePathError error, String rawInput) {
+		public boolean isValid() {
+			return error == null && path != null;
+		}
 	}
 
 	private String noteFilePath = "";
@@ -87,22 +100,58 @@ public class LightningNotesConfig {
 		return configDir.resolve("lightningnotes").resolve("note.md");
 	}
 
-	public Path resolveNotePath(Path configDir) {
-		if (noteFilePath == null || noteFilePath.isBlank()) {
-			return getDefaultNotePath(configDir);
+	public NotePathResolution validateNotePath(Path configDir) {
+		return validateNotePath(this.noteFilePath, configDir);
+	}
+
+	/**
+	 * Validates and resolves a configured note path, rejecting syntax errors, directories,
+	 * and paths nested under an existing regular file.
+	 */
+	public static NotePathResolution validateNotePath(String rawPath, Path configDir) {
+		if (rawPath == null || rawPath.isBlank()) {
+			return new NotePathResolution(getDefaultNotePath(configDir), null, "");
 		}
-		String trimmed = noteFilePath.trim();
-		if (trimmed.equals("~")) {
-			return Path.of(System.getProperty("user.home", "."));
+		String trimmed = rawPath.trim();
+		if (trimmed.equals("~") || trimmed.endsWith("/") || trimmed.endsWith("\\")) {
+			return new NotePathResolution(null, NotePathError.IS_DIRECTORY, trimmed);
 		}
-		if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
-			return Path.of(System.getProperty("user.home", "."), trimmed.substring(2));
-		}
+
+		Path resolved;
 		try {
-			return Path.of(trimmed);
-		} catch (Exception e) {
-			return getDefaultNotePath(configDir);
+			if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+				String remainder = trimmed.substring(2);
+				if (remainder.isBlank()) {
+					return new NotePathResolution(null, NotePathError.IS_DIRECTORY, trimmed);
+				}
+				resolved = Path.of(System.getProperty("user.home", "."), remainder);
+			} else {
+				resolved = Path.of(trimmed);
+			}
+		} catch (InvalidPathException e) {
+			return new NotePathResolution(null, NotePathError.INVALID_SYNTAX, trimmed);
 		}
+
+		Path rawFileName = resolved.getFileName();
+		if (rawFileName == null || rawFileName.toString().equals(".") || rawFileName.toString().equals("..")) {
+			return new NotePathResolution(null, NotePathError.IS_DIRECTORY, trimmed);
+		}
+
+		Path normalized = resolved.toAbsolutePath().normalize();
+		if (normalized.getFileName() == null || Files.isDirectory(normalized)) {
+			return new NotePathResolution(null, NotePathError.IS_DIRECTORY, trimmed);
+		}
+
+		for (Path ancestor = normalized.getParent(); ancestor != null; ancestor = ancestor.getParent()) {
+			if (Files.exists(ancestor)) {
+				if (!Files.isDirectory(ancestor)) {
+					return new NotePathResolution(null, NotePathError.PARENT_NOT_DIRECTORY, trimmed);
+				}
+				break;
+			}
+		}
+
+		return new NotePathResolution(resolved, null, trimmed);
 	}
 
 	public static LightningNotesConfig load(Path configDir) {

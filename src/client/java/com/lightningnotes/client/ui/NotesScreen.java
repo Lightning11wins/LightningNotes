@@ -39,6 +39,16 @@ public class NotesScreen extends Screen {
 	private static final int RESIZE_HIT_HALF = 4;
 	private static final int HEADER_BTN_SIZE = 16;
 	private static final int HEADER_BTN_GAP = 3;
+	private static final int FOOTER_SINGLE_ROW_H = 24;
+	private static final int FOOTER_TWO_ROW_H = 38;
+	private static final int FOOTER_BTN_H = 16;
+	private static final int FOOTER_BTN_PAD_X = 6;
+
+	private record FooterButton(int x, int y, int width, int height) {
+		boolean contains(double mx, double my) {
+			return mx >= x && mx < x + width && my >= y && my < y + height;
+		}
+	}
 
 	private static final long SLIDE_DURATION_MS = 130L;
 	private static final long AUTOSAVE_DEBOUNCE_MS = 600L;
@@ -61,6 +71,7 @@ public class NotesScreen extends Screen {
 
 	private boolean dirty = false;
 	private long lastEditMs = 0L;
+	private LightningNotesConfig.NotePathResolution pathError = null;
 
 	private boolean draggingResize = false;
 	private boolean draggingSelection = false;
@@ -78,6 +89,17 @@ public class NotesScreen extends Screen {
 	}
 
 	private void reloadFromDiskAndFocusTop() {
+		LightningNotesConfig.NotePathResolution resolution = ConfigManager.validateNotePath();
+		if (!resolution.isValid()) {
+			this.pathError = resolution;
+			this.document.setTextAndReset("");
+			this.document.placeCaretAtTop();
+			this.scrollY = 0;
+			this.dirty = false;
+			invalidateLayout();
+			return;
+		}
+		this.pathError = null;
 		String content = ConfigManager.loadOrReloadNote();
 		this.document.setTextAndReset(content);
 		this.document.placeCaretAtTop();
@@ -87,8 +109,15 @@ public class NotesScreen extends Screen {
 	}
 
 	private void onConfigUpdated() {
-		// If the user changed the note path in settings, reload the newly selected file
-		if (ConfigManager.getNoteStorage().hasExternalChanges(ConfigManager.getResolvedNotePath())) {
+		LightningNotesConfig.NotePathResolution resolution = ConfigManager.validateNotePath();
+		if (!resolution.isValid()) {
+			this.pathError = resolution;
+			invalidateLayout();
+			return;
+		}
+		boolean hadPathError = this.pathError != null;
+		this.pathError = null;
+		if (hadPathError || ConfigManager.getNoteStorage().hasExternalChanges(resolution.path())) {
 			reloadFromDiskAndFocusTop();
 		} else {
 			invalidateLayout();
@@ -133,6 +162,9 @@ public class NotesScreen extends Screen {
 	}
 
 	public void flushSave() {
+		if (this.pathError != null) {
+			return;
+		}
 		if (this.dirty) {
 			ConfigManager.saveNote(this.document.getText());
 			this.dirty = false;
@@ -212,8 +244,39 @@ public class NotesScreen extends Screen {
 		return Math.max(40, effectivePanelWidth() - EDITOR_PAD_X * 2 - SCROLLBAR_WIDTH - 3);
 	}
 
+	private boolean hasFooter() {
+		return this.pathError != null;
+	}
+
+	private boolean isFooterTwoRow() {
+		return effectivePanelWidth() < 190;
+	}
+
+	private int footerHeight() {
+		if (!hasFooter()) {
+			return 0;
+		}
+		return isFooterTwoRow() ? FOOTER_TWO_ROW_H : FOOTER_SINGLE_ROW_H;
+	}
+
+	private int footerTop() {
+		return panelY() + panelHeight() - footerHeight();
+	}
+
+	private FooterButton footerSettingsButton() {
+		Component label = Component.translatable("screen.lightningnotes.notes.open_settings");
+		int btnW = this.font.width(label) + FOOTER_BTN_PAD_X * 2;
+		int px = panelX();
+		int pw = effectivePanelWidth();
+		int fy = footerTop();
+		if (isFooterTwoRow()) {
+			return new FooterButton(px + 6, fy + 18, Math.min(pw - 12, btnW), FOOTER_BTN_H);
+		}
+		return new FooterButton(px + pw - 6 - btnW, fy + (FOOTER_SINGLE_ROW_H - FOOTER_BTN_H) / 2, btnW, FOOTER_BTN_H);
+	}
+
 	private int editorHeight() {
-		return Math.max(30, panelHeight() - HEADER_HEIGHT - EDITOR_PAD_Y * 2);
+		return Math.max(30, panelHeight() - HEADER_HEIGHT - footerHeight() - EDITOR_PAD_Y * 2);
 	}
 
 	private boolean isInsidePanel(double x, double y) {
@@ -337,6 +400,13 @@ public class NotesScreen extends Screen {
 		// Slim top bar title + icon buttons
 		int titleY = py + (HEADER_HEIGHT - this.font.lineHeight) / 2;
 		graphics.text(this.font, this.title, px + 8, titleY, 0xFFB8C0D4, false);
+		if (this.pathError != null) {
+			int dotX = px + 8 + this.font.width(this.title) + 5;
+			int dotY = py + (HEADER_HEIGHT - 5) / 2;
+			if (dotX + 5 < pinBtnX() - 4) {
+				graphics.fill(dotX, dotY, dotX + 5, dotY + 5, 0xFFE05A66);
+			}
+		}
 
 		int btnY = headerButtonY();
 		int pinX = pinBtnX();
@@ -376,9 +446,10 @@ public class NotesScreen extends Screen {
 			ClientCompat.setTextInputArea(this.minecraft, edLeft, edTop, edLeft + edW, edTop + edH);
 		}
 
-		graphics.enableScissor(px + 2, py + HEADER_HEIGHT + 1, px + pw - 2, py + ph - 2);
+		int viewportBottom = py + ph - footerHeight() - 2;
+		graphics.enableScissor(px + 2, py + HEADER_HEIGHT + 1, px + pw - 2, Math.max(py + HEADER_HEIGHT + 1, viewportBottom));
 
-		if (document.getText().isEmpty()) {
+		if (document.getText().isEmpty() && this.pathError == null) {
 			graphics.text(
 				this.font,
 				Component.translatable("screen.lightningnotes.notes.placeholder"),
@@ -421,10 +492,16 @@ public class NotesScreen extends Screen {
 			graphics.fill(trackX, thumbY, trackX + SCROLLBAR_WIDTH, thumbY + thumbH, 0x889AA4BC);
 		}
 
+		// Footer bar for path error
+		boolean hoveringFooterBtn = false;
+		if (this.pathError != null) {
+			hoveringFooterBtn = renderPathErrorFooter(graphics, px, footerTop(), pw, footerHeight(), bgAlpha, mouseX, mouseY);
+		}
+
 		// Editor cursor & interactive hover tooltips (checkboxes & @username mentions)
-		if (!hoveringResize && !hoverPin && !hoverSet && !hoverCls
+		if (!hoveringResize && !hoverPin && !hoverSet && !hoverCls && !hoveringFooterBtn
 			&& mouseX >= px + 2 && mouseX <= px + pw - 2
-			&& mouseY >= py + HEADER_HEIGHT + 1 && mouseY <= py + ph - 2) {
+			&& mouseY >= py + HEADER_HEIGHT + 1 && mouseY < py + ph - footerHeight()) {
 			double relX = mouseX - edLeft;
 			double relY = mouseY - edTop + scrollY;
 			CheckboxRect cb = MarkdownLayoutRenderer.hitTestCheckbox(layoutResult, relX, relY);
@@ -445,6 +522,60 @@ public class NotesScreen extends Screen {
 		}
 
 		super.extractRenderState(graphics, mouseX, mouseY, partialTick);
+	}
+
+	private boolean renderPathErrorFooter(
+		GuiGraphicsExtractor graphics,
+		int px,
+		int fy,
+		int pw,
+		int fh,
+		int bgAlpha,
+		int mouseX,
+		int mouseY
+	) {
+		int footerBg = (Math.min(255, bgAlpha + 20) << 24) | 0x002B161A;
+		graphics.fill(px + 1, fy, px + pw - 1, fy + fh - 1, footerBg);
+		graphics.fill(px + 1, fy, px + pw - 1, fy + 1, 0xCCE05A66);
+
+		Component msg = Component.translatable("screen.lightningnotes.notes.path_error");
+		int textY = isFooterTwoRow() ? fy + 5 : fy + (fh - this.font.lineHeight) / 2;
+		graphics.text(this.font, msg, px + 8, textY, 0xFFF5A3AA, false);
+
+		FooterButton settingsBtn = footerSettingsButton();
+		boolean hovered = !draggingResize && settingsBtn.contains(mouseX, mouseY);
+		drawFooterButton(
+			graphics,
+			settingsBtn,
+			Component.translatable("screen.lightningnotes.notes.open_settings"),
+			hovered,
+			0xFF3A4154,
+			0xFF4C5670
+		);
+		if (hovered) {
+			graphics.requestCursor(CursorTypes.POINTING_HAND);
+			return true;
+		}
+		if (!draggingResize && mouseX >= px && mouseX <= px + pw && mouseY >= fy && mouseY <= fy + fh) {
+			Component detail = Component.translatable(ConfigManager.getNotePathErrorKey(this.pathError.error()));
+			graphics.setTooltipForNextFrame(this.font, detail, mouseX, mouseY);
+		}
+		return false;
+	}
+
+	private void drawFooterButton(
+		GuiGraphicsExtractor graphics,
+		FooterButton btn,
+		Component label,
+		boolean hovered,
+		int bgColor,
+		int hoverColor
+	) {
+		graphics.fill(btn.x(), btn.y(), btn.x() + btn.width(), btn.y() + btn.height(), hovered ? hoverColor : bgColor);
+		graphics.outline(btn.x(), btn.y(), btn.width(), btn.height(), 0x88FFFFFF);
+		int tx = btn.x() + (btn.width() - this.font.width(label)) / 2;
+		int ty = btn.y() + (btn.height() - this.font.lineHeight) / 2;
+		graphics.text(this.font, label, tx, ty, 0xFFFFFFFF, false);
 	}
 
 	private void drawHeaderButtonBg(GuiGraphicsExtractor graphics, int x, int y, boolean hovered, boolean active) {
@@ -524,8 +655,18 @@ public class NotesScreen extends Screen {
 			return true;
 		}
 
-		// 4. Inside editor viewport
-		if (my >= panelY() + HEADER_HEIGHT) {
+		// 4. Footer buttons
+		if (this.pathError != null && my >= footerTop()) {
+			if (footerSettingsButton().contains(mx, my)) {
+				if (this.minecraft != null) {
+					ClientCompat.setScreen(this.minecraft, new ConfigScreen(this, this::onConfigUpdated));
+				}
+			}
+			return true;
+		}
+
+		// 5. Inside editor viewport
+		if (my >= panelY() + HEADER_HEIGHT && my < footerTop()) {
 			ensureLayoutUpToDate();
 			double relX = mx - editorLeft();
 			double relY = my - editorTop() + scrollY;
@@ -656,6 +797,11 @@ public class NotesScreen extends Screen {
 		// If the user bound a non-typing function key (F1-F24) to open notes, pressing it again closes
 		if (openKeyMapping != null && openKeyMapping.matches(event) && isNonTypingToggleKey(key)) {
 			onClose();
+			return true;
+		}
+
+		// Invalid note path: the buffer is empty and unsavable, so the editor is read-only
+		if (this.pathError != null) {
 			return true;
 		}
 
@@ -840,7 +986,7 @@ public class NotesScreen extends Screen {
 	@Override
 	public boolean charTyped(CharacterEvent event) {
 		int cp = event.codepoint();
-		if (Character.isISOControl(cp)) {
+		if (this.pathError != null || Character.isISOControl(cp)) {
 			return false;
 		}
 		String ch = event.codepointAsString();

@@ -17,6 +17,8 @@ public class ConfigScreen extends Screen {
 	private final LightningNotesConfig draft;
 
 	private EditBox notePathBox;
+	private Button doneButton;
+	private LightningNotesConfig.NotePathResolution pathValidation;
 	private int panelTop;
 	private int panelLeft;
 	private int panelWidth;
@@ -37,7 +39,7 @@ public class ConfigScreen extends Screen {
 		this.panelWidth = Math.min(340, this.width - 24);
 		this.panelLeft = (this.width - this.panelWidth) / 2;
 		int rowHeight = 24;
-		int totalHeight = 205;
+		int totalHeight = 217;
 		this.panelTop = Math.max(24, (this.height - totalHeight) / 2);
 
 		int y = this.panelTop + 16;
@@ -56,7 +58,10 @@ public class ConfigScreen extends Screen {
 		this.notePathBox.setMaxLength(512);
 		this.notePathBox.setValue(this.draft.getNoteFilePath());
 		this.notePathBox.setHint(Component.literal(ConfigManager.getDefaultNotePath().toString()));
-		this.notePathBox.setResponder(this.draft::setNoteFilePath);
+		this.notePathBox.setResponder(value -> {
+			this.draft.setNoteFilePath(value);
+			updatePathValidation();
+		});
 		this.addRenderableWidget(this.notePathBox);
 
 		this.addRenderableWidget(Button.builder(
@@ -64,10 +69,11 @@ public class ConfigScreen extends Screen {
 			btn -> {
 				this.draft.setNoteFilePath("");
 				this.notePathBox.setValue("");
+				updatePathValidation();
 			}
 		).bounds(this.panelLeft + pathWidth + 4, y, resetWidth, 20).build());
 
-		y += rowHeight + 4;
+		y += rowHeight + 16;
 
 		int halfWidth = (this.panelWidth - 6) / 2;
 		int rightColX = this.panelLeft + halfWidth + 6;
@@ -157,7 +163,7 @@ public class ConfigScreen extends Screen {
 		y += rowHeight + 10;
 
 		// Bottom buttons: Save & Done | Cancel
-		this.addRenderableWidget(Button.builder(
+		this.doneButton = this.addRenderableWidget(Button.builder(
 			Component.translatable("screen.lightningnotes.config.done"),
 			btn -> saveAndClose()
 		).bounds(this.panelLeft, y, halfWidth, 20).build());
@@ -166,9 +172,25 @@ public class ConfigScreen extends Screen {
 			Component.translatable("screen.lightningnotes.config.cancel"),
 			btn -> onClose()
 		).bounds(rightColX, y, halfWidth, 20).build());
+
+		updatePathValidation();
+	}
+
+	private void updatePathValidation() {
+		this.pathValidation = LightningNotesConfig.validateNotePath(
+			this.draft.getNoteFilePath(),
+			ConfigManager.getConfigDir()
+		);
+		if (this.doneButton != null) {
+			this.doneButton.active = this.pathValidation.isValid();
+		}
 	}
 
 	private void saveAndClose() {
+		updatePathValidation();
+		if (!this.pathValidation.isValid()) {
+			return;
+		}
 		this.draft.sanitize();
 		ConfigManager.get().copyFrom(this.draft);
 		ConfigManager.saveConfig();
@@ -190,6 +212,15 @@ public class ConfigScreen extends Screen {
 			this.panelTop + 4,
 			0xFFCCCCCC
 		);
+		if (this.pathValidation != null && !this.pathValidation.isValid()) {
+			graphics.text(
+				this.font,
+				Component.translatable(ConfigManager.getNotePathErrorKey(this.pathValidation.error())),
+				this.panelLeft,
+				this.panelTop + 39,
+				0xFFFF7A85
+			);
+		}
 	}
 
 	@Override

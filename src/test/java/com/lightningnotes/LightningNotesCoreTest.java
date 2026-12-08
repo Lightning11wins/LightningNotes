@@ -11,12 +11,14 @@ import com.lightningnotes.storage.NoteStorage;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class LightningNotesCoreTest {
@@ -170,13 +172,70 @@ class LightningNotesCoreTest {
 		assertTrue(loaded.isReducedMotion());
 
 		NoteStorage storage = new NoteStorage();
-		Path notePath = loaded.resolveNotePath(tempDir);
+		Path notePath = loaded.validateNotePath(tempDir).path();
 		storage.save(notePath, "# Hello\r\n- [ ] Test");
 		assertFalse(storage.hasExternalChanges(notePath));
 
 		Files.writeString(notePath, "# Updated Externally\nNew line");
 		assertTrue(storage.hasExternalChanges(notePath));
 		assertEquals("# Updated Externally\nNew line", storage.reloadIfChanged(notePath));
+	}
+
+	@Test
+	void notePathValidationRejectsDirectoriesAndMalformedPaths(@TempDir Path tempDir) throws Exception {
+		// Blank path resolves to default note.md
+		LightningNotesConfig.NotePathResolution defaultRes = LightningNotesConfig.validateNotePath("   ", tempDir);
+		assertTrue(defaultRes.isValid());
+		assertEquals(LightningNotesConfig.getDefaultNotePath(tempDir), defaultRes.path());
+
+		// Bare ~ and trailing slashes are rejected as directories
+		assertEquals(
+			LightningNotesConfig.NotePathError.IS_DIRECTORY,
+			LightningNotesConfig.validateNotePath("~", tempDir).error()
+		);
+		assertEquals(
+			LightningNotesConfig.NotePathError.IS_DIRECTORY,
+			LightningNotesConfig.validateNotePath("~/", tempDir).error()
+		);
+		assertEquals(
+			LightningNotesConfig.NotePathError.IS_DIRECTORY,
+			LightningNotesConfig.validateNotePath(tempDir.resolve("notes") + "/", tempDir).error()
+		);
+
+		// Existing directory is rejected
+		LightningNotesConfig dirCfg = new LightningNotesConfig();
+		dirCfg.setNoteFilePath(tempDir.toString());
+		assertEquals(
+			LightningNotesConfig.NotePathError.IS_DIRECTORY,
+			dirCfg.validateNotePath(tempDir).error()
+		);
+
+		// Path nested under an existing regular file is rejected
+		Path existingFile = tempDir.resolve("not_a_dir.txt");
+		Files.writeString(existingFile, "data");
+		assertEquals(
+			LightningNotesConfig.NotePathError.PARENT_NOT_DIRECTORY,
+			LightningNotesConfig.validateNotePath(existingFile.resolve("note.md").toString(), tempDir).error()
+		);
+
+		// Null byte syntax error is rejected
+		assertEquals(
+			LightningNotesConfig.NotePathError.INVALID_SYNTAX,
+			LightningNotesConfig.validateNotePath("bad\0path.md", tempDir).error()
+		);
+
+		// Non-existent file inside a creatable directory is valid
+		Path customNote = tempDir.resolve("sub").resolve("custom.md");
+		LightningNotesConfig.NotePathResolution validCustom = LightningNotesConfig.validateNotePath(customNote.toString(), tempDir);
+		assertTrue(validCustom.isValid());
+		assertEquals(customNote, validCustom.path());
+
+		// NoteStorage also rejects null and directory paths directly
+		NoteStorage storage = new NoteStorage();
+		assertThrows(IOException.class, () -> storage.load(null));
+		assertThrows(IOException.class, () -> storage.load(tempDir));
+		assertThrows(IOException.class, () -> storage.save(null, "hello"));
+		assertThrows(IOException.class, () -> storage.save(tempDir, "hello"));
 	}
 
 	private static String joinedText(ParsedLine line) {

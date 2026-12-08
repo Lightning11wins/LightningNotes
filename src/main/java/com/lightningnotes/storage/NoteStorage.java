@@ -20,6 +20,12 @@ public class NoteStorage {
 	private boolean loaded = false;
 
 	public String load(Path path) throws IOException {
+		if (path == null) {
+			throw new IOException("Failed to load note: path is null");
+		}
+		if (Files.isDirectory(path)) {
+			throw new IOException("Failed to load note '" + path + "': path is a directory");
+		}
 		this.trackedPath = path;
 		if (!Files.exists(path)) {
 			this.cachedContent = "";
@@ -61,6 +67,12 @@ public class NoteStorage {
 	}
 
 	public void save(Path path, String content) throws IOException {
+		if (path == null) {
+			throw new IOException("Failed to save note: path is null");
+		}
+		if (Files.isDirectory(path)) {
+			throw new IOException("Failed to save note '" + path + "': path is a directory");
+		}
 		String normalized = normalizeLineEndings(content == null ? "" : content);
 		Path parent = path.toAbsolutePath().getParent();
 		if (parent != null) {
