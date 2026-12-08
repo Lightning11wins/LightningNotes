@@ -6,6 +6,7 @@ import com.lightningnotes.client.hud.PinnedNotesHud;
 import com.lightningnotes.client.ui.NotesScreen;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
@@ -43,10 +44,15 @@ public class LightningNotesClient implements ClientModInitializer {
 		);
 
 		ClientTickEvents.END_CLIENT_TICK.register(LightningNotesClient::onClientTick);
+		ClientLifecycleEvents.CLIENT_STOPPING.register(client -> ConfigManager.shutdownSync());
 		LOGGER.info("LightningNotes client initialized!");
 	}
 
 	private static void onClientTick(Minecraft mc) {
+		boolean shouldPoll = (mc.player != null && mc.level != null && ConfigManager.get().isPinned())
+			|| (ClientCompat.getScreen(mc) instanceof NotesScreen);
+		ConfigManager.setPollingActive(shouldPoll);
+
 		if (mc.player == null) {
 			lastHurtTime = 0;
 			lastHealth = -1.0f;

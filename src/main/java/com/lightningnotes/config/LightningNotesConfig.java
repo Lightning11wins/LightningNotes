@@ -38,7 +38,7 @@ public class LightningNotesConfig {
 		}
 	}
 
-	private String noteFilePath = "";
+	private volatile String noteFilePath = "";
 	private PanelSide panelSide = PanelSide.RIGHT;
 	private int panelWidth = DEFAULT_PANEL_WIDTH;
 	private float panelOpacity = DEFAULT_PANEL_OPACITY;

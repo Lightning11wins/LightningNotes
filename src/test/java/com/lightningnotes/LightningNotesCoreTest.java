@@ -238,6 +238,54 @@ class LightningNotesCoreTest {
 		assertThrows(IOException.class, () -> storage.save(tempDir, "hello"));
 	}
 
+	@Test
+	void noteStorageDetectsConflictsAndPreservesExternalEdits(@TempDir Path tempDir) throws Exception {
+		Path notePath = tempDir.resolve("sync_note.md");
+		NoteStorage storage = new NoteStorage();
+
+		// Initial load of non-existent file starts a tracked revision
+		storage.load(notePath);
+		NoteStorage.NoteSnapshot initial = storage.getSnapshot();
+		assertEquals("", initial.content());
+		assertEquals(notePath, initial.path());
+
+		// Matching expectedRevision saves normally and advances revision
+		NoteStorage.SaveResult firstSave = storage.saveIfUnchanged(notePath, "# Local v1", initial.revision());
+		assertTrue(firstSave.isSaved());
+		assertEquals("# Local v1", Files.readString(notePath));
+		long editorRevision = firstSave.snapshot().revision();
+		assertTrue(editorRevision > initial.revision());
+
+		// External edit on disk blocks saveIfUnchanged without clobbering disk
+		Files.writeString(notePath, "# External edit from Obsidian\nMore text");
+		NoteStorage.SaveResult conflictOnSave = storage.saveIfUnchanged(notePath, "# Local v2", editorRevision);
+		assertTrue(conflictOnSave.isConflict());
+		assertEquals("# External edit from Obsidian\nMore text", Files.readString(notePath));
+		assertEquals("# External edit from Obsidian\nMore text", conflictOnSave.snapshot().content());
+
+		// Background poll advancing revision also blocks stale editor revision
+		long syncedRevision = conflictOnSave.snapshot().revision();
+		Files.writeString(notePath, "# External edit v2");
+		NoteStorage.NoteSnapshot polled = storage.reloadSnapshotIfChanged(notePath);
+		assertTrue(polled.revision() > syncedRevision);
+		NoteStorage.SaveResult conflictAfterPoll = storage.saveIfUnchanged(notePath, "# Stale local edit", syncedRevision);
+		assertTrue(conflictAfterPoll.isConflict());
+		assertEquals("# External edit v2", Files.readString(notePath));
+
+		// Explicit overwrite saves and resumes clean saveIfUnchanged
+		NoteStorage.NoteSnapshot forced = storage.save(notePath, "# Forced overwrite");
+		assertEquals("# Forced overwrite", Files.readString(notePath));
+		NoteStorage.SaveResult cleanSave = storage.saveIfUnchanged(notePath, "# Clean follow-up", forced.revision());
+		assertTrue(cleanSave.isSaved());
+		assertEquals("# Clean follow-up", Files.readString(notePath));
+
+		// External deletion triggers a conflict without recreating the file
+		Files.delete(notePath);
+		NoteStorage.SaveResult conflictAfterDelete = storage.saveIfUnchanged(notePath, "# Recreated?", cleanSave.snapshot().revision());
+		assertTrue(conflictAfterDelete.isConflict());
+		assertFalse(Files.exists(notePath));
+	}
+
 	private static String joinedText(ParsedLine line) {
 		StringBuilder sb = new StringBuilder();
 		for (StyledSegment seg : line.segments()) {

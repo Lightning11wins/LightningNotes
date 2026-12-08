@@ -12,6 +12,7 @@ import com.lightningnotes.config.LightningNotesConfig;
 import com.lightningnotes.editor.EditorDocument;
 import com.lightningnotes.markdown.MarkdownModel.ParsedDocument;
 import com.lightningnotes.markdown.MarkdownParser;
+import com.lightningnotes.storage.NoteStorage.NoteSnapshot;
 import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.platform.cursor.CursorTypes;
 import net.minecraft.client.KeyMapping;
@@ -22,7 +23,9 @@ import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.network.chat.Component;
 
+import java.nio.file.Path;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * Translucent full-height side-panel Markdown Live Preview editor.
@@ -43,11 +46,15 @@ public class NotesScreen extends Screen {
 	private static final int FOOTER_TWO_ROW_H = 38;
 	private static final int FOOTER_BTN_H = 16;
 	private static final int FOOTER_BTN_PAD_X = 6;
+	private static final int FOOTER_BTN_GAP = 4;
 
 	private record FooterButton(int x, int y, int width, int height) {
 		boolean contains(double mx, double my) {
 			return mx >= x && mx < x + width && my >= y && my < y + height;
 		}
+	}
+
+	private record ConflictFooterButtons(FooterButton reload, FooterButton overwrite) {
 	}
 
 	private static final long SLIDE_DURATION_MS = 130L;
@@ -71,6 +78,9 @@ public class NotesScreen extends Screen {
 
 	private boolean dirty = false;
 	private long lastEditMs = 0L;
+	private long syncedRevision = 0L;
+	private Path syncedPath = null;
+	private boolean externalConflict = false;
 	private LightningNotesConfig.NotePathResolution pathError = null;
 
 	private boolean draggingResize = false;
@@ -92,6 +102,9 @@ public class NotesScreen extends Screen {
 		LightningNotesConfig.NotePathResolution resolution = ConfigManager.validateNotePath();
 		if (!resolution.isValid()) {
 			this.pathError = resolution;
+			this.externalConflict = false;
+			this.syncedRevision = 0L;
+			this.syncedPath = null;
 			this.document.setTextAndReset("");
 			this.document.placeCaretAtTop();
 			this.scrollY = 0;
@@ -100,8 +113,11 @@ public class NotesScreen extends Screen {
 			return;
 		}
 		this.pathError = null;
-		String content = ConfigManager.loadOrReloadNote();
-		this.document.setTextAndReset(content);
+		this.externalConflict = false;
+		NoteSnapshot snapshot = ConfigManager.loadOrReloadNoteSnapshot();
+		this.syncedRevision = snapshot.revision();
+		this.syncedPath = snapshot.path();
+		this.document.setTextAndReset(snapshot.content());
 		this.document.placeCaretAtTop();
 		this.scrollY = 0;
 		this.dirty = false;
@@ -112,15 +128,89 @@ public class NotesScreen extends Screen {
 		LightningNotesConfig.NotePathResolution resolution = ConfigManager.validateNotePath();
 		if (!resolution.isValid()) {
 			this.pathError = resolution;
+			this.externalConflict = false;
 			invalidateLayout();
 			return;
 		}
 		boolean hadPathError = this.pathError != null;
 		this.pathError = null;
-		if (hadPathError || ConfigManager.getNoteStorage().hasExternalChanges(resolution.path())) {
+		NoteSnapshot snapshot = ConfigManager.getNoteSnapshot();
+		boolean pathChanged = !Objects.equals(this.syncedPath, resolution.path());
+		if (hadPathError || pathChanged) {
 			reloadFromDiskAndFocusTop();
+		} else if (snapshot.revision() != this.syncedRevision) {
+			if (this.dirty) {
+				enterExternalConflict();
+			} else {
+				applySilentReload(snapshot);
+			}
 		} else {
 			invalidateLayout();
+		}
+	}
+
+	private void checkExternalSync() {
+		NoteSnapshot snapshot = ConfigManager.getNoteSnapshot();
+		if (snapshot.revision() == this.syncedRevision || !Objects.equals(snapshot.path(), this.syncedPath)) {
+			return;
+		}
+		if (this.dirty) {
+			enterExternalConflict();
+		} else {
+			applySilentReload(snapshot);
+		}
+	}
+
+	private void applySilentReload(NoteSnapshot snapshot) {
+		this.syncedRevision = snapshot.revision();
+		this.externalConflict = false;
+		if (snapshot.content().equals(this.document.getText())) {
+			return;
+		}
+		int prevCaret = this.document.getCaret();
+		this.document.setTextAndReset(snapshot.content());
+		this.document.setCaret(prevCaret, false);
+		this.dirty = false;
+		invalidateLayout();
+		if (this.font != null) {
+			ensureLayoutUpToDate();
+		}
+	}
+
+	private void enterExternalConflict() {
+		if (!this.externalConflict) {
+			this.externalConflict = true;
+			if (this.font != null) {
+				ensureCaretVisible();
+			}
+		}
+	}
+
+	private void resolveConflictByReload() {
+		NoteSnapshot snapshot = ConfigManager.loadOrReloadNoteSnapshot();
+		this.syncedRevision = snapshot.revision();
+		this.syncedPath = snapshot.path();
+		this.externalConflict = false;
+		this.dirty = false;
+		int prevCaret = this.document.getCaret();
+		this.document.setTextAndReset(snapshot.content());
+		this.document.setCaret(prevCaret, false);
+		invalidateLayout();
+		if (this.font != null) {
+			ensureLayoutUpToDate();
+		}
+	}
+
+	private void resolveConflictByOverwrite() {
+		ConfigManager.NoteSaveResult result = ConfigManager.forceSaveNote(this.document.getText());
+		if (result.status() == ConfigManager.NoteSaveStatus.SAVED) {
+			this.syncedRevision = result.snapshot().revision();
+			this.syncedPath = result.snapshot().path();
+			this.dirty = false;
+			this.externalConflict = false;
+			if (this.font != null) {
+				clampScroll();
+			}
 		}
 	}
 
@@ -156,18 +246,32 @@ public class NotesScreen extends Screen {
 	@Override
 	public void tick() {
 		super.tick();
-		if (this.dirty && System.currentTimeMillis() - this.lastEditMs >= AUTOSAVE_DEBOUNCE_MS) {
+		if (this.pathError == null) {
+			checkExternalSync();
+		}
+		if (this.dirty && !this.externalConflict && this.pathError == null
+			&& System.currentTimeMillis() - this.lastEditMs >= AUTOSAVE_DEBOUNCE_MS) {
 			flushSave();
 		}
 	}
 
 	public void flushSave() {
-		if (this.pathError != null) {
+		if (this.pathError != null || this.externalConflict || !this.dirty) {
 			return;
 		}
-		if (this.dirty) {
-			ConfigManager.saveNote(this.document.getText());
+		ConfigManager.NoteSaveResult result = ConfigManager.saveNoteIfUnchanged(
+			this.document.getText(),
+			this.syncedRevision
+		);
+		if (result.status() == ConfigManager.NoteSaveStatus.SAVED) {
+			this.syncedRevision = result.snapshot().revision();
+			this.syncedPath = result.snapshot().path();
 			this.dirty = false;
+		} else if (result.status() == ConfigManager.NoteSaveStatus.CONFLICT) {
+			enterExternalConflict();
+		} else {
+			// Back off briefly after a save error so autosave does not hammer disk every tick
+			this.lastEditMs = System.currentTimeMillis() + 4400L;
 		}
 	}
 
@@ -245,11 +349,26 @@ public class NotesScreen extends Screen {
 	}
 
 	private boolean hasFooter() {
-		return this.pathError != null;
+		return this.pathError != null || this.externalConflict;
 	}
 
 	private boolean isFooterTwoRow() {
-		return effectivePanelWidth() < 190;
+		int pw = effectivePanelWidth();
+		if (this.font == null) {
+			return this.pathError != null ? pw < 190 : pw < 220;
+		}
+		if (this.pathError != null) {
+			int msgW = this.font.width(Component.translatable("screen.lightningnotes.notes.path_error"));
+			int btnW = this.font.width(Component.translatable("screen.lightningnotes.notes.open_settings")) + FOOTER_BTN_PAD_X * 2;
+			return 8 + msgW + 8 + btnW + 6 > pw;
+		}
+		if (this.externalConflict) {
+			int msgW = this.font.width(Component.translatable("screen.lightningnotes.notes.conflict"));
+			int reloadW = this.font.width(Component.translatable("screen.lightningnotes.notes.conflict.reload")) + FOOTER_BTN_PAD_X * 2;
+			int overwriteW = this.font.width(Component.translatable("screen.lightningnotes.notes.conflict.overwrite")) + FOOTER_BTN_PAD_X * 2;
+			return 8 + msgW + 8 + reloadW + FOOTER_BTN_GAP + overwriteW + 6 > pw;
+		}
+		return false;
 	}
 
 	private int footerHeight() {
@@ -273,6 +392,36 @@ public class NotesScreen extends Screen {
 			return new FooterButton(px + 6, fy + 18, Math.min(pw - 12, btnW), FOOTER_BTN_H);
 		}
 		return new FooterButton(px + pw - 6 - btnW, fy + (FOOTER_SINGLE_ROW_H - FOOTER_BTN_H) / 2, btnW, FOOTER_BTN_H);
+	}
+
+	private ConflictFooterButtons conflictFooterButtons() {
+		Component reloadLabel = Component.translatable("screen.lightningnotes.notes.conflict.reload");
+		Component overwriteLabel = Component.translatable("screen.lightningnotes.notes.conflict.overwrite");
+		int reloadW = this.font.width(reloadLabel) + FOOTER_BTN_PAD_X * 2;
+		int overwriteW = this.font.width(overwriteLabel) + FOOTER_BTN_PAD_X * 2;
+		int px = panelX();
+		int pw = effectivePanelWidth();
+		int fy = footerTop();
+		if (isFooterTwoRow()) {
+			int avail = Math.max(20, pw - 12 - FOOTER_BTN_GAP);
+			int total = reloadW + overwriteW;
+			if (total > avail) {
+				reloadW = Math.max(10, avail * reloadW / total);
+				overwriteW = Math.max(10, avail - reloadW);
+			}
+			int btnY = fy + 18;
+			return new ConflictFooterButtons(
+				new FooterButton(px + 6, btnY, reloadW, FOOTER_BTN_H),
+				new FooterButton(px + 6 + reloadW + FOOTER_BTN_GAP, btnY, overwriteW, FOOTER_BTN_H)
+			);
+		}
+		int btnY = fy + (FOOTER_SINGLE_ROW_H - FOOTER_BTN_H) / 2;
+		int overwriteX = px + pw - 6 - overwriteW;
+		int reloadX = overwriteX - FOOTER_BTN_GAP - reloadW;
+		return new ConflictFooterButtons(
+			new FooterButton(reloadX, btnY, reloadW, FOOTER_BTN_H),
+			new FooterButton(overwriteX, btnY, overwriteW, FOOTER_BTN_H)
+		);
 	}
 
 	private int editorHeight() {
@@ -400,11 +549,12 @@ public class NotesScreen extends Screen {
 		// Slim top bar title + icon buttons
 		int titleY = py + (HEADER_HEIGHT - this.font.lineHeight) / 2;
 		graphics.text(this.font, this.title, px + 8, titleY, 0xFFB8C0D4, false);
-		if (this.pathError != null) {
+		if (this.pathError != null || this.externalConflict) {
 			int dotX = px + 8 + this.font.width(this.title) + 5;
 			int dotY = py + (HEADER_HEIGHT - 5) / 2;
 			if (dotX + 5 < pinBtnX() - 4) {
-				graphics.fill(dotX, dotY, dotX + 5, dotY + 5, 0xFFE05A66);
+				int dotColor = this.pathError != null ? 0xFFE05A66 : 0xFFE8A838;
+				graphics.fill(dotX, dotY, dotX + 5, dotY + 5, dotColor);
 			}
 		}
 
@@ -492,10 +642,12 @@ public class NotesScreen extends Screen {
 			graphics.fill(trackX, thumbY, trackX + SCROLLBAR_WIDTH, thumbY + thumbH, 0x889AA4BC);
 		}
 
-		// Footer bar for path error
+		// Footer bar for path error or external sync conflict
 		boolean hoveringFooterBtn = false;
 		if (this.pathError != null) {
 			hoveringFooterBtn = renderPathErrorFooter(graphics, px, footerTop(), pw, footerHeight(), bgAlpha, mouseX, mouseY);
+		} else if (this.externalConflict) {
+			hoveringFooterBtn = renderConflictFooter(graphics, px, footerTop(), pw, footerHeight(), bgAlpha, mouseX, mouseY);
 		}
 
 		// Editor cursor & interactive hover tooltips (checkboxes & @username mentions)
@@ -558,6 +710,54 @@ public class NotesScreen extends Screen {
 		}
 		if (!draggingResize && mouseX >= px && mouseX <= px + pw && mouseY >= fy && mouseY <= fy + fh) {
 			Component detail = Component.translatable(ConfigManager.getNotePathErrorKey(this.pathError.error()));
+			graphics.setTooltipForNextFrame(this.font, detail, mouseX, mouseY);
+		}
+		return false;
+	}
+
+	private boolean renderConflictFooter(
+		GuiGraphicsExtractor graphics,
+		int px,
+		int fy,
+		int pw,
+		int fh,
+		int bgAlpha,
+		int mouseX,
+		int mouseY
+	) {
+		int footerBg = (Math.min(255, bgAlpha + 20) << 24) | 0x002B2214;
+		graphics.fill(px + 1, fy, px + pw - 1, fy + fh - 1, footerBg);
+		graphics.fill(px + 1, fy, px + pw - 1, fy + 1, 0xCCE8A838);
+
+		Component msg = Component.translatable("screen.lightningnotes.notes.conflict");
+		int textY = isFooterTwoRow() ? fy + 5 : fy + (fh - this.font.lineHeight) / 2;
+		graphics.text(this.font, msg, px + 8, textY, 0xFFF5D08A, false);
+
+		ConflictFooterButtons buttons = conflictFooterButtons();
+		boolean hoverReload = !draggingResize && buttons.reload().contains(mouseX, mouseY);
+		boolean hoverOverwrite = !draggingResize && buttons.overwrite().contains(mouseX, mouseY);
+		drawFooterButton(
+			graphics,
+			buttons.reload(),
+			Component.translatable("screen.lightningnotes.notes.conflict.reload"),
+			hoverReload,
+			0xFF3A4154,
+			0xFF4C5670
+		);
+		drawFooterButton(
+			graphics,
+			buttons.overwrite(),
+			Component.translatable("screen.lightningnotes.notes.conflict.overwrite"),
+			hoverOverwrite,
+			0xFF8A5A1C,
+			0xFFA86F24
+		);
+		if (hoverReload || hoverOverwrite) {
+			graphics.requestCursor(CursorTypes.POINTING_HAND);
+			return true;
+		}
+		if (!draggingResize && mouseX >= px && mouseX <= px + pw && mouseY >= fy && mouseY <= fy + fh) {
+			Component detail = Component.translatable("screen.lightningnotes.notes.conflict.tooltip");
 			graphics.setTooltipForNextFrame(this.font, detail, mouseX, mouseY);
 		}
 		return false;
@@ -656,10 +856,19 @@ public class NotesScreen extends Screen {
 		}
 
 		// 4. Footer buttons
-		if (this.pathError != null && my >= footerTop()) {
-			if (footerSettingsButton().contains(mx, my)) {
-				if (this.minecraft != null) {
-					ClientCompat.setScreen(this.minecraft, new ConfigScreen(this, this::onConfigUpdated));
+		if (hasFooter() && my >= footerTop()) {
+			if (this.pathError != null) {
+				if (footerSettingsButton().contains(mx, my)) {
+					if (this.minecraft != null) {
+						ClientCompat.setScreen(this.minecraft, new ConfigScreen(this, this::onConfigUpdated));
+					}
+				}
+			} else if (this.externalConflict) {
+				ConflictFooterButtons buttons = conflictFooterButtons();
+				if (buttons.reload().contains(mx, my)) {
+					resolveConflictByReload();
+				} else if (buttons.overwrite().contains(mx, my)) {
+					resolveConflictByOverwrite();
 				}
 			}
 			return true;

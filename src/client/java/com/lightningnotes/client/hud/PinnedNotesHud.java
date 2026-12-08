@@ -8,6 +8,7 @@ import com.lightningnotes.client.ui.NotesScreen;
 import com.lightningnotes.config.LightningNotesConfig;
 import com.lightningnotes.markdown.MarkdownModel.ParsedDocument;
 import com.lightningnotes.markdown.MarkdownParser;
+import com.lightningnotes.storage.NoteStorage.NoteSnapshot;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
@@ -21,13 +22,11 @@ public final class PinnedNotesHud {
 	private static final int OUTER_MARGIN = 6;
 	private static final int PAD_X = 9;
 	private static final int PAD_Y = 7;
-	private static final long EXTERNAL_POLL_MS = 1000L;
 
-	private static String cachedText = null;
+	private static long cachedRevision = -1L;
 	private static int cachedWidth = -1;
 	private static ParsedDocument cachedDoc = null;
 	private static LayoutResult cachedLayout = null;
-	private static long lastPollMs = 0L;
 
 	private PinnedNotesHud() {
 	}
@@ -44,13 +43,8 @@ public final class PinnedNotesHud {
 			return;
 		}
 
-		long now = System.currentTimeMillis();
-		if (now - lastPollMs >= EXTERNAL_POLL_MS) {
-			lastPollMs = now;
-			ConfigManager.loadOrReloadNote();
-		}
-
-		String text = ConfigManager.getNoteStorage().getCachedContent();
+		NoteSnapshot snapshot = ConfigManager.getNoteSnapshot();
+		String text = snapshot.content();
 		if (text == null || text.isBlank()) {
 			return;
 		}
@@ -62,8 +56,8 @@ public final class PinnedNotesHud {
 		int panelW = Math.clamp(cfg.getPanelWidth(), LightningNotesConfig.MIN_PANEL_WIDTH, maxAllowedW);
 		int contentW = Math.max(40, panelW - PAD_X * 2);
 
-		if (cachedLayout == null || cachedWidth != contentW || !text.equals(cachedText)) {
-			cachedText = text;
+		if (cachedLayout == null || cachedWidth != contentW || cachedRevision != snapshot.revision()) {
+			cachedRevision = snapshot.revision();
 			cachedWidth = contentW;
 			cachedDoc = MarkdownParser.parse(text, -1, -1);
 			cachedLayout = MarkdownLayoutRenderer.layout(font, cachedDoc, contentW);
