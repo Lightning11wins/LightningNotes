@@ -3,6 +3,7 @@ package com.lightningnotes.client;
 import com.lightningnotes.client.compat.ClientCompat;
 import com.lightningnotes.client.config.ConfigManager;
 import com.lightningnotes.client.hud.PinnedNotesHud;
+import com.lightningnotes.client.render.PlayerHeadCache;
 import com.lightningnotes.client.ui.NotesScreen;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.api.ClientModInitializer;
@@ -10,9 +11,12 @@ import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+import net.fabricmc.fabric.api.resource.v1.ResourceLoader;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.resources.Identifier;
+import net.minecraft.server.packs.PackType;
+import net.minecraft.server.packs.resources.ResourceManagerReloadListener;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -43,12 +47,21 @@ public class LightningNotesClient implements ClientModInitializer {
 			PinnedNotesHud::extractRenderState
 		);
 
+		ResourceLoader.get(PackType.CLIENT_RESOURCES).registerReloadListener(
+			Identifier.fromNamespaceAndPath(MOD_ID, "player_head_cache"),
+			(ResourceManagerReloadListener) resourceManager -> PlayerHeadCache.clearGrayscaleFaces()
+		);
+
 		ClientTickEvents.END_CLIENT_TICK.register(LightningNotesClient::onClientTick);
-		ClientLifecycleEvents.CLIENT_STOPPING.register(client -> ConfigManager.shutdownSync());
+		ClientLifecycleEvents.CLIENT_STOPPING.register(client -> {
+			ConfigManager.shutdownSync();
+			PlayerHeadCache.shutdown();
+		});
 		LOGGER.info("LightningNotes client initialized!");
 	}
 
 	private static void onClientTick(Minecraft mc) {
+		PlayerHeadCache.onClientTick(mc);
 		boolean shouldPoll = (mc.player != null && mc.level != null && ConfigManager.get().isPinned())
 			|| (ClientCompat.getScreen(mc) instanceof NotesScreen);
 		ConfigManager.setPollingActive(shouldPoll);

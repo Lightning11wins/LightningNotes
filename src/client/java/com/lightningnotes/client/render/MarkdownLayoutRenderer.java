@@ -437,7 +437,8 @@ public final class MarkdownLayoutRenderer {
 	) {
 		StyledSegment seg = run.segment();
 		String username = seg.mentionUsername();
-		boolean online = PlayerHeadCache.isOnline(username);
+		PlayerHeadCache.PlayerStatus status = PlayerHeadCache.resolve(username);
+		boolean online = status.online();
 
 		int bg = online ? COLOR_MENTION_ONLINE_BG : COLOR_MENTION_OFFLINE_BG;
 		int border = online ? COLOR_MENTION_ONLINE_BORDER : COLOR_MENTION_OFFLINE_BORDER;
@@ -455,7 +456,7 @@ public final class MarkdownLayoutRenderer {
 		int facePx = Math.max(7, Math.round(run.faceSize()));
 		int faceX = x + MENTION_PAD_X;
 		int faceY = pillTop + Math.max(1, (pillH - facePx) / 2);
-		PlayerHeadCache.renderFace(graphics, username, faceX, faceY, facePx, contentAlpha);
+		PlayerHeadCache.renderFace(graphics, status, faceX, faceY, facePx, contentAlpha);
 
 		// Username text next to face
 		float textX = faceX + facePx + MENTION_FACE_GAP;

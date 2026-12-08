@@ -1,5 +1,7 @@
 package com.lightningnotes;
 
+import com.lightningnotes.cache.LookupCooldownTracker;
+import com.lightningnotes.cache.SoftEvictingCache;
 import com.lightningnotes.config.LightningNotesConfig;
 import com.lightningnotes.editor.EditorDocument;
 import com.lightningnotes.markdown.MarkdownModel.BlockType;
@@ -14,6 +16,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -284,6 +287,68 @@ class LightningNotesCoreTest {
 		NoteStorage.SaveResult conflictAfterDelete = storage.saveIfUnchanged(notePath, "# Recreated?", cleanSave.snapshot().revision());
 		assertTrue(conflictAfterDelete.isConflict());
 		assertFalse(Files.exists(notePath));
+	}
+
+	@Test
+	void softEvictingCacheProtectsActiveWorkingSetAndEvictsStaleEntries() {
+		long staleWindowMs = 5L * 60_000L;
+		SoftEvictingCache<String, Integer> cache = new SoftEvictingCache<>(256, staleWindowMs);
+
+		// 300 actively used entries stay resident without thrashing
+		for (int i = 0; i < 300; i++) {
+			cache.put("player_" + i, i, 1_000L + i);
+		}
+		List<String> evicted = new ArrayList<>();
+		assertEquals(0, cache.evictStale(60_000L, (k, v) -> evicted.add(k)));
+		assertEquals(300, cache.size());
+		assertTrue(evicted.isEmpty());
+
+		// Refresh 270 entries so only the last 30 become stale
+		long now = 400_000L;
+		for (int i = 0; i < 270; i++) {
+			assertEquals(i, cache.get("player_" + i, now));
+		}
+		assertEquals(30, cache.evictStale(now, (k, v) -> evicted.add(k)));
+		assertEquals(270, cache.size());
+		assertEquals(30, evicted.size());
+
+		// Once all remaining entries age out, eviction trims down to the 256 soft cap
+		evicted.clear();
+		assertEquals(14, cache.evictStale(now + staleWindowMs, (k, v) -> evicted.add(k)));
+		assertEquals(256, cache.size());
+		assertEquals(14, evicted.size());
+
+		// Clearing releases every remaining entry
+		evicted.clear();
+		cache.clear((k, v) -> evicted.add(k));
+		assertEquals(0, cache.size());
+		assertEquals(256, evicted.size());
+	}
+
+	@Test
+	void lookupCooldownTrackerDeduplicatesAndRetriesAfterBackoff() {
+		long failCooldownMs = 60_000L;
+		long notFoundTtlMs = 15L * 60_000L;
+		LookupCooldownTracker tracker = new LookupCooldownTracker(failCooldownMs, notFoundTtlMs);
+
+		assertTrue(tracker.tryStart("notch", 1_000L));
+		assertFalse(tracker.tryStart("notch", 1_050L));
+
+		tracker.markFailed("notch", 2_000L);
+		assertFalse(tracker.tryStart("notch", 2_000L + failCooldownMs - 1L));
+		assertTrue(tracker.tryStart("notch", 2_000L + failCooldownMs));
+		tracker.markSuccess("notch");
+		assertTrue(tracker.tryStart("notch", 2_000L + failCooldownMs + 10L));
+
+		assertTrue(tracker.tryStart("typo_user", 5_000L));
+		tracker.markNotFound("typo_user", 5_000L);
+		assertFalse(tracker.tryStart("typo_user", 5_000L + notFoundTtlMs - 1L));
+		assertTrue(tracker.tryStart("typo_user", 5_000L + notFoundTtlMs));
+
+		// Pruning drops expired entries while preserving in-flight lookups
+		tracker.markNotFound("typo_user", 10_000L);
+		tracker.pruneExpired(10_000L + notFoundTtlMs);
+		assertEquals(1, tracker.size());
 	}
 
 	private static String joinedText(ParsedLine line) {
